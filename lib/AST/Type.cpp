@@ -14,6 +14,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "swift/AST/Ownership.h"
 #define DEBUG_TYPE "ast-types"
 
 #include "clang/AST/Type.h"
@@ -730,7 +731,7 @@ Type TypeBase::addCurriedSelfType(const DeclContext *dc) {
   }
 
   auto selfTy = dc->getSelfInterfaceType();
-  auto selfParam = AnyFunctionType::Param(selfTy);
+  auto selfParam = AnyFunctionType::Param::bodyAccess(selfTy);
   // FIXME: Verify ExtInfo state is correct, not working by accident.
   if (sig) {
     GenericFunctionType::ExtInfo info;
@@ -1008,6 +1009,23 @@ Type TypeBase::getArrayElementType() {
 
   // Array<T>
   return arrayType->getGenericArgs()[0];
+}
+
+std::optional<APInt> TypeBase::getInlineArrayCount() {
+  if (!isInlineArray() && !is_InlineArray())
+    return std::nullopt;
+
+  auto arrayType = getAs<StructType>();
+  if (!arrayType)
+    return std::nullopt;
+
+  // InlineArray<n, T>
+  auto countType = arrayType->getGenericArgs()[0];
+
+  if (!countType->is<IntegerType>())
+    return std::nullopt;
+
+  return countType->castTo<IntegerType>()->getValue();
 }
 
 Type TypeBase::getInlineArrayElementType() {
@@ -2031,7 +2049,7 @@ AnyFunctionType::Param::getCanonical(CanGenericSignature genericSig) const {
   // Param.
   return Param(getPlainType()->getReducedType(genericSig),
                getLabel(), getParameterFlags(),
-               /*InternalLabel=*/Identifier());
+               /*InternalLabel=*/Identifier(), getAccessScope());
 }
 
 CanType TypeBase::computeCanonicalType() {
@@ -2966,7 +2984,12 @@ public:
   
   CanType visitFunctionType(FunctionType *func, CanType subst) {
     if (auto substFunc = dyn_cast<FunctionType>(subst)) {
-      if (!func->hasSameExtInfoAs(substFunc))
+      // FIXME: Scopes are ignored, and the result mixes the access scopes of
+      // the substituted parameters with the scope signature of the original.
+      auto extInfo = func->getExtInfo().withScopeSignature(ScopeSignature());
+      auto substExtInfo =
+          substFunc->getExtInfo().withScopeSignature(ScopeSignature());
+      if (!extInfo.isEqualTo(substExtInfo, useClangTypes(func)))
         return CanType();
       
       if (func->getParams().size() != substFunc->getParams().size())
@@ -3826,6 +3849,10 @@ static bool matchesFunctionType(CanAnyFunctionType fn1, CanAnyFunctionType fn2,
     if (!ext2.isNoEscape())
       ext1 = ext1.withNoEscape(false);
   }
+  // FIXME: Scopes are ignored; overrides need to check that signatures
+  // actually match.
+  ext1 = ext1.withScopeSignature(ScopeSignature());
+  ext2 = ext2.withScopeSignature(ScopeSignature());
   bool compareClangTypes = useClangTypes(fn1);
   // Under AllowMissingClangType (set for deserialization near-matches), a
   // function type that carries a Clang type is compatible with one that lacks
@@ -3924,12 +3951,31 @@ static bool matches(CanType t1, CanType t2, TypeMatchOptions matchMode,
       if (fn2Params.size() != fn1Params.size()) {
         return false;
       }
-
+      
       // Inputs are contravariant.
       for (auto i : indices(fn2.getParams())) {
+        if (fn1Params[i].isVariadic() != fn2Params[i].isVariadic())
+          return false;
+
         if (!matches(fn2Params[i].getOldType(), fn1Params[i].getOldType(),
                      matchMode, ParameterPosition::ParameterTupleElement,
                      OptionalUnwrapping::None)) {
+          return false;
+        }
+        
+        auto getOwnership = [&](AnyFunctionType::Param p) -> ValueOwnership {
+          auto ownership = p.getValueOwnership();
+          if (ownership == ValueOwnership::Default) {
+            ownership = matchMode.contains(TypeMatchFlags::MatchAsInitParams)
+              ? ValueOwnership::Owned
+              : ValueOwnership::Shared;
+          }
+          return ownership;
+        };
+        
+        if (!matchMode.contains(
+              TypeMatchFlags::AllowMismatchedParameterOwnership)
+            && getOwnership(fn1Params[i]) != getOwnership(fn2Params[i])) {
           return false;
         }
 
@@ -3940,7 +3986,12 @@ static bool matches(CanType t1, CanType t2, TypeMatchOptions matchMode,
       }
 
       // Results are covariant.
-      return (matches(fn1.getResult(), fn2.getResult(), matchMode,
+      auto resultMatchMode = matchMode;
+      if (matchMode.contains(TypeMatchFlags::MatchAsInit)) {
+        resultMatchMode -= TypeMatchFlags::MatchAsInit;
+        resultMatchMode |= TypeMatchFlags::MatchAsInitParams;
+      }
+      return (matches(fn1.getResult(), fn2.getResult(), resultMatchMode,
                       ParameterPosition::NotParameter,
                       OptionalUnwrapping::None));
     };
@@ -4037,6 +4088,17 @@ int TupleType::getNamedElementId(Identifier I) const {
 
   // Otherwise, name not found.
   return -1;
+}
+
+bool TupleType::isHomogeneous() const {
+  if (getNumElements() == 0)
+    return true;
+
+  CanType firstTy = getElementType(0)->getCanonicalType();
+  return llvm::all_of(getElementTypes(), [&](Type elemTy) {
+    return elemTy->isTypeVariableOrMember() ||
+              elemTy->getCanonicalType() == firstTy;
+  });
 }
 
 ArchetypeType::ArchetypeType(TypeKind Kind,
@@ -4584,6 +4646,25 @@ Type AnyFunctionType::getThrownError() const {
   }
 }
 
+bool AnyFunctionType::hasTypeDependencyFor(ProtocolDecl *P) const {
+  if (!hasTypeDependencies())
+    return false;
+
+  auto known = P->getKnownProtocolKind();
+  if (!known)
+    return false;
+
+  switch (*known) {
+  case KnownProtocolKind::Sendable:
+    return hasTypeDependencyFor(TypeDependenceKind::Sendable);
+  case KnownProtocolKind::Copyable:
+  case KnownProtocolKind::Deinitable:
+    return hasTypeDependencyFor(TypeDependenceKind::ExecutionSemantics);
+  default:
+    return false;
+  }
+}
+
 Type AnyFunctionType::getTypeDependencyFor(TypeDependenceKind kind) const {
   switch (getKind()) {
   case TypeKind::Function:
@@ -4619,6 +4700,17 @@ Type AnyFunctionType::getGlobalActor() const {
     return cast<FunctionType>(this)->getGlobalActor();
   case TypeKind::GenericFunction:
     return cast<GenericFunctionType>(this)->getGlobalActor();
+  default:
+    llvm_unreachable("Illegal type kind for AnyFunctionType.");
+  }
+}
+
+ScopeSignature AnyFunctionType::getScopeSignature() const {
+  switch (getKind()) {
+  case TypeKind::Function:
+    return cast<FunctionType>(this)->getScopeSignature();
+  case TypeKind::GenericFunction:
+    return cast<GenericFunctionType>(this)->getScopeSignature();
   default:
     llvm_unreachable("Illegal type kind for AnyFunctionType.");
   }
@@ -4723,7 +4815,8 @@ AnyFunctionType::getCanonicalExtInfo(bool useClangFunctionType) const {
   return ExtInfo(
       bits,
       useClangFunctionType ? getCanonicalClangTypeInfo() : ClangTypeInfo(),
-      globalActor, thrownError, typeDependencies, getLifetimeDependencies());
+      globalActor, thrownError, typeDependencies, getLifetimeDependencies(),
+      getScopeSignature());
 }
 
 bool AnyFunctionType::hasNonDerivableClangType() {
@@ -4869,6 +4962,21 @@ bool Type::findIf(llvm::function_ref<bool(Type)> pred) const {
   return walk(Walker(pred));
 }
 
+bool TypeBase::hasBareError() {
+  // The type can't contain a bare error if it doesn't contain
+  // an error at all.
+  if (!hasError()) return false;
+
+  return Type(this).findIf([](Type type) {
+    if (auto errorType = dyn_cast<ErrorType>(type.getPointer())) {
+      auto originalType = errorType->getOriginalType();
+      if (!originalType) return true;
+      if (originalType->hasBareError()) return true;
+    }
+    return false;
+  });
+}
+
 TypeTraitResult TypeBase::canBeClass() {
   // Foreign reference types are represented as Swift classes in the AST,
   // however, they use custom retain/release operations, and therefore aren't
@@ -4949,12 +5057,12 @@ ReferenceCounting TypeBase::getReferenceCounting() {
   CanType type = getCanonicalType();
   ASTContext &ctx = type->getASTContext();
 
-  if (isForeignReferenceType())
-    return lookThroughAllOptionalTypes()
-                   ->getClassDecl()
-                   ->hasRefCountingAnnotations()
-               ? ReferenceCounting::Custom
-               : ReferenceCounting::None;
+  if (auto classDecl =
+          lookThroughAllOptionalTypes()->getClassDecl()) {
+    if (auto frtBase = classDecl->getForeignReferenceSuperclassOrSelf())
+      return frtBase->hasRefCountingAnnotations() ? ReferenceCounting::Custom
+                                                  : ReferenceCounting::None;
+  }
 
   ReferenceCounting defaultRefCounting = ReferenceCounting::Unknown;
 
@@ -5124,7 +5232,8 @@ AnyFunctionType *AnyFunctionType::getWithoutDifferentiability() const {
   SmallVector<Param, 8> newParams;
   for (auto &param : getParams()) {
     Param newParam(param.getPlainType(), param.getLabel(),
-                   param.getParameterFlags().withNoDerivative(false));
+                   param.getParameterFlags().withNoDerivative(false),
+                   /*internalLabel=*/Identifier(), param.getAccessScope());
     newParams.push_back(newParam);
   }
   auto nonDiffExtInfo =
@@ -5502,7 +5611,7 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
                 NonDifferentiableDifferentiabilityParameter,
             DerivativeFunctionTypeError::TypeAndIndex(paramType, i));
 
-      differentialParams.push_back(AnyFunctionType::Param(
+      differentialParams.push_back(AnyFunctionType::Param::bodyAccess(
           paramTan->getType(), Identifier(), diffParam.getParameterFlags()));
     }
     Type differentialResult;
@@ -5571,7 +5680,7 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
     for (auto i : range(resultTanTypes.size())) {
       auto resultTanType = resultTanTypes[i];
       auto flags = ParameterTypeFlags().withInOut(false);
-      pullbackParams.push_back(AnyFunctionType::Param(
+      pullbackParams.push_back(AnyFunctionType::Param::bodyAccess(
           resultTanType, Identifier(), flags));
     }
     // Then append semantic result parameters.
@@ -5581,7 +5690,7 @@ AnyFunctionType::getAutoDiffDerivativeFunctionLinearMapType(
       auto semanticResultParamTan =
           semanticResultParamType->getAutoDiffTangentSpace(lookupConformance);
       auto flags = ParameterTypeFlags().withInOut(true);
-      pullbackParams.push_back(AnyFunctionType::Param(
+      pullbackParams.push_back(AnyFunctionType::Param::bodyAccess(
           semanticResultParamTan->getType(), Identifier(), flags));
     }
     // FIXME: Verify ExtInfo state is correct, not working by accident.
@@ -5675,26 +5784,6 @@ SourceLoc swift::extractNearestSourceLoc(Type ty) {
     return extractNearestSourceLoc(nominal);
 
   return SourceLoc();
-}
-
-StringRef swift::getNameForParamSpecifier(ParamSpecifier specifier) {
-  switch (specifier) {
-  case ParamSpecifier::Default:
-    return "default";
-  case ParamSpecifier::InOut:
-    return "inout";
-  case ParamSpecifier::Borrowing:
-    return "borrowing";
-  case ParamSpecifier::Consuming:
-    return "consuming";
-  case ParamSpecifier::LegacyShared:
-    return "__shared";
-  case ParamSpecifier::LegacyOwned:
-    return "__owned";
-  case ParamSpecifier::ImplicitlyCopyableConsuming:
-    return "implicitly_copyable_consuming";
-  }
-  llvm_unreachable("bad ParamSpecifier");
 }
 
 static std::optional<DiagnosticBehavior>

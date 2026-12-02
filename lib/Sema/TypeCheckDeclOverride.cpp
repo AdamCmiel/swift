@@ -646,62 +646,6 @@ static void diagnoseGeneralOverrideFailure(ValueDecl *decl,
   }
 }
 
-// Returns true if an override with the given parameter ownership specifier is
-// allowed over a base method with a given parameter ownership specifier.
-static bool paramSpecifiersMatch(const ValueDecl *baseDecl,
-                                 ParamSpecifier baseSpec,
-                                 ParamSpecifier derivedSpec) {
-  // We allow for specifier mismatches between imported ObjC base methods and
-  // Swift overrides.
-  if (baseDecl->isObjC() && baseDecl->hasClangNode()) {
-    return true;
-  }
-  
-  // The default ownership for initializer parameters is consuming. For other
-  // declarations it's borrowing.
-  auto defaultSpecifier = isa<ConstructorDecl>(baseDecl)
-    ? ParamSpecifier::Consuming
-    : ParamSpecifier::Borrowing;
-  
-  baseSpec = baseSpec == ParamSpecifier::Default
-    ? defaultSpecifier : baseSpec;
-  derivedSpec = derivedSpec == ParamSpecifier::Default
-    ? defaultSpecifier : derivedSpec;
-  
-#define SPECS(b, d) (unsigned(b) << 16 | unsigned(d))
-  switch ((SPECS(baseSpec, derivedSpec))) {
-  // Exact matches are OK.
-  case SPECS(ParamSpecifier::InOut, ParamSpecifier::InOut):
-  case SPECS(ParamSpecifier::Borrowing, ParamSpecifier::Borrowing):
-  case SPECS(ParamSpecifier::Consuming, ParamSpecifier::Consuming):
-  case SPECS(ParamSpecifier::LegacyShared, ParamSpecifier::LegacyShared):
-  case SPECS(ParamSpecifier::LegacyOwned, ParamSpecifier::LegacyOwned):
-  case SPECS(ParamSpecifier::ImplicitlyCopyableConsuming,
-             ParamSpecifier::ImplicitlyCopyableConsuming):
-  
-  // Modifiers from different eras may be matched as long as they have the same
-  // external ownership behavior.
-  case SPECS(ParamSpecifier::Borrowing, ParamSpecifier::LegacyShared):
-  case SPECS(ParamSpecifier::LegacyShared, ParamSpecifier::Borrowing):
-  case SPECS(ParamSpecifier::Consuming, ParamSpecifier::LegacyOwned):
-  case SPECS(ParamSpecifier::Consuming,
-             ParamSpecifier::ImplicitlyCopyableConsuming):
-  case SPECS(ParamSpecifier::LegacyOwned, ParamSpecifier::Consuming):
-  case SPECS(ParamSpecifier::LegacyOwned,
-             ParamSpecifier::ImplicitlyCopyableConsuming):
-  case SPECS(ParamSpecifier::ImplicitlyCopyableConsuming,
-             ParamSpecifier::Consuming):
-  case SPECS(ParamSpecifier::ImplicitlyCopyableConsuming,
-             ParamSpecifier::LegacyOwned):
-    
-    return true;
-  
-  default:
-    return false;
-  }
-#undef SPECS
-}
-
 static bool parameterTypesMatch(const ValueDecl *derivedDecl,
                                 const ValueDecl *baseDecl,
                                 TypeMatchOptions matchMode) {
@@ -1672,6 +1616,7 @@ namespace  {
     UNINTERESTING_ATTR(CDecl)
     UNINTERESTING_ATTR(COM)
     UNINTERESTING_ATTR(Callable)
+    UNINTERESTING_ATTR(ScopeParams)
     UNINTERESTING_ATTR(Concurrent)
     UNINTERESTING_ATTR(Consuming)
     UNINTERESTING_ATTR(Coroutine)
@@ -1744,6 +1689,7 @@ namespace  {
     UNINTERESTING_ATTR(Used)
     UNINTERESTING_ATTR(Section)
     UNINTERESTING_ATTR(Target)
+    UNINTERESTING_ATTR(TailAllocated)
     UNINTERESTING_ATTR(SwiftNativeObjCRuntimeBase)
     UNINTERESTING_ATTR(ShowInInterface)
     UNINTERESTING_ATTR(Specialize)
@@ -1766,6 +1712,7 @@ namespace  {
     UNINTERESTING_ATTR(Postfix)
     UNINTERESTING_ATTR(Infix)
     UNINTERESTING_ATTR(ReferenceOwnership)
+    UNINTERESTING_ATTR(CArrayProjection)
 
     UNINTERESTING_ATTR(SynthesizedProtocol)
     UNINTERESTING_ATTR(RequiresStoredPropertyInits)
@@ -1975,8 +1922,12 @@ checkOverrideAvailability(ValueDecl *override, ValueDecl *base) {
   if (baseAccessor && overrideAccessor) {
     // Skip implicit accessors since they're synthesized with availability that
     // matches the accessors that they were derived from and therefore
-    // diagnostics for them will be redundant.
-    if (baseAccessor->isImplicit())
+    // diagnostics for them will be redundant. An explicit unavailable accessor
+    // that overrides an implicit one (e.g. the setter of a stored property) is
+    // still reachable through dynamic dispatch, though.
+    if (baseAccessor->isImplicit() &&
+        (overrideAccessor->isImplicit() ||
+         result.first != OverrideAvailability::OverrideUnavailable))
       return {OverrideAvailability::Ignored, std::nullopt};
 
     // If we're checking an accessor that's overriding another accessor, ignore
@@ -2297,28 +2248,59 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
     break;
   }
   case OverrideAvailability::OverrideUnavailable: {
+    // An unavailable override is still reachable through dynamic dispatch, so
+    // it must be rejected.
     auto unavailableAttr = constraint->getAttr();
     auto domain = unavailableAttr.getDomain();
     auto parsedAttr = unavailableAttr.getParsedAttr();
 
+    // Marking a refined protocol requirement unavailable is fine.
+    if (isa<ProtocolDecl>(override->getDeclContext()))
+      break;
+
+    // `@_spi_available` overrides are printed as unavailable in public
+    // interfaces so this diagnostic cannot be enforced in swiftinterfaces.
+    if (override->getDeclContext()->isInSwiftinterface())
+      break;
+
+    // Only unconditional unavailability is banned, since it is meant to
+    // represent unreachability at runtime.
+    if (constraint->getReason() !=
+        AvailabilityRestriction::Reason::UnavailableUnconditionally)
+      break;
+
+    std::optional<LanguageMode> warnUntilLanguageMode;
     switch (domain.getKind()) {
     case AvailabilityDomain::Kind::Universal:
     case AvailabilityDomain::Kind::SwiftLanguageMode:
     case AvailabilityDomain::Kind::StandaloneSwiftRuntime:
     case AvailabilityDomain::Kind::PackageDescription:
     case AvailabilityDomain::Kind::Platform:
-      // FIXME: [availability] Diagnose as an error in a future Swift version.
+      // Diagnosing overrides that are unavailable in these domains would be
+      // source breaking for Swift 6 and earlier.
+      warnUntilLanguageMode = LanguageMode::future;
       break;
     case AvailabilityDomain::Kind::Embedded:
     case AvailabilityDomain::Kind::Custom:
-      if (parsedAttr->getLocation().isValid())
-        ctx.Diags.diagnose(override, diag::override_unavailable, override)
-            .fixItRemove(parsedAttr->getRangeWithAt());
-      else
-        ctx.Diags.diagnose(override, diag::override_unavailable, override);
-      ctx.Diags.diagnose(base, diag::overridden_here);
       break;
     }
+
+    auto diag =
+        ctx.Diags.diagnose(override, diag::override_unavailable, override);
+    diag.warnUntilLanguageMode(warnUntilLanguageMode);
+
+    // Only suggest removing the attribute if it was written on the override,
+    // rather than inherited from an enclosing extension or added by a macro.
+    auto attrLoc = parsedAttr->getLocation();
+    bool isAttrWrittenOnOverride =
+        attrLoc.isValid() &&
+        llvm::is_contained(override->getAttrs(), parsedAttr) &&
+        ctx.SourceMgr.findBufferContainingLoc(attrLoc) ==
+            ctx.SourceMgr.findBufferContainingLoc(override->getLoc());
+    if (isAttrWrittenOnOverride)
+      diag.fixItRemove(parsedAttr->getRangeWithAt());
+    diag.flush();
+    ctx.Diags.diagnose(base, diag::overridden_here);
     break;
   }
   case OverrideAvailability::OverrideLessAvailable: {
@@ -2331,22 +2313,21 @@ static bool checkSingleOverride(ValueDecl *override, ValueDecl *base) {
     break;
   }
 
-  if (ctx.LangOpts.hasFeature(Feature::StrictMemorySafety, /*allowMigration=*/true)) {
-    // If the override is unsafe but the base declaration is not, then the
-    // inheritance itself is unsafe.
-    auto subs = SubstitutionMap::getOverrideSubstitutions(base, override);
-    ConcreteDeclRef overrideRef(override);
-    ConcreteDeclRef baseRef(base, subs);
-    if (isUnsafe(overrideRef) && !isUnsafe(baseRef)) {
-      // Don't diagnose @unsafe overrides if the subclass is @unsafe.
-      auto overridingClass = override->getDeclContext()->getSelfClassDecl();
-      bool shouldDiagnose = !overridingClass || !isUnsafe(overridingClass);
+  // If the override is unsafe but the base declaration is not, then the
+  // inheritance itself is unsafe.
+  auto subs = SubstitutionMap::getOverrideSubstitutions(base, override);
+  ConcreteDeclRef overrideRef(override);
+  ConcreteDeclRef baseRef(base, subs);
+  if (isUnsafe(overrideRef) && !isUnsafe(baseRef)) {
+    // Don't diagnose @unsafe overrides if the subclass is @unsafe.
+    auto overridingClass = override->getDeclContext()->getSelfClassDecl();
+    bool shouldDiagnose = !overridingClass || !isUnsafe(overridingClass);
 
-      if (shouldDiagnose) {
-        diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
-      }
+    if (shouldDiagnose) {
+      diagnoseUnsafeUse(UnsafeUse::forOverride(override, base));
     }
   }
+
   /// Check attributes associated with the base; some may need to merged with
   /// or checked against attributes in the overriding declaration.
   AttributeOverrideChecker attrChecker(base, override);

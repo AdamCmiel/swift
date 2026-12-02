@@ -84,7 +84,7 @@ private extension AllocStackInst {
           dv.salvageEnumPayload(index: use.index, caseIndex: caseIndex, enumType: oldAllocType.objectType, context)
         } else {
           // Kill the operand, and fix the type to be the enum type rather than the payload type.
-          dv.killOperand(index: use.index, withType: oldAllocType)
+          dv.killOperand(index: use.index, withType: oldAllocType, context)
         }
       case is DestroyAddrInst, is DeallocStackInst, is StoreInst:
         break
@@ -146,7 +146,16 @@ private extension AllocStackInst {
     // bb1:
     //   %a = unchecked_take_enum_data_addr %enum, #Optional.some
     // ```
-    let builder = Builder(before: take, context)
+    // However, the non-destructive `unchecked_inplace_enum_data_addr` can be located before the store
+    // in the same block. In this case the new store must be placed at the original store, because the
+    // stored value is not available before it, e.g.
+    // ```
+    //   %a = unchecked_inplace_enum_data_addr %enum, #Optional.some
+    //   %e = enum $Optional<T>, #Optional.some, %x
+    //   store %e to %allocstack
+    // ```
+    let isProjectionBeforeStore = take.parentBlock == store.parentBlock && take.dominatesInBlock(store)
+    let builder = Builder(before: isProjectionBeforeStore ? store : take, context)
     let type = take.type.objectType
     let ued = builder.createUncheckedEnumData(enum: store.source, caseIndex: take.caseIndex, resultType: type)
 
@@ -428,7 +437,8 @@ private extension AllocStackInst {
           isCopy: ucca.isCopy)
         context.erase(instruction: ucca)
       case let dv as DebugValueInst:
-        if self.type.isExistential || dv.location.isInlined || dv.debugReconstructionBlock != nil {
+        if self.type.isExistential || dv.debugVariable?.scope?.inlinedCallSite != nil
+            || dv.debugReconstructionBlock != nil {
           // We cannot retype the debug_value of an existential: all debug_values of a variable
           // must have the same type, and there may be other debug_values of the variable in the
           // function, e.g. an `undef` marker which SILGen emits when a variable is consumed.
@@ -439,7 +449,7 @@ private extension AllocStackInst {
           // specialization suffix (prior art exists in
           // SILCloner::remapFunction()).
           // For now, just remove affected variables.
-          dv.killOperand(index: use.index)
+          dv.killOperand(index: use.index, context)
         } else {
           // An existential archetype cannot be the type of a source variable. Therefore there
           // are no SILGen'd debug_values of other types for the variable.
@@ -575,7 +585,7 @@ private extension DebugValueInst {
     guard operandType.objectType.isLoadable(in: self.parentFunction),
           enumType.isLoadable(in: self.parentFunction) else {
       // Kill the operand, and fix the type to be the enum type rather than the payload type.
-      self.killOperand(index: index, withType: enumType)
+      self.killOperand(index: index, withType: enumType, context)
       return
     }
 
@@ -603,6 +613,6 @@ private extension DebugValueInst {
     debugBB.eraseArgument(at: index, context)
     let newArg = debugBB.insertPhiArgument(
       atPosition: index, type: operandType, ownership: .none, context)
-    loadVal.operand.set(to: newArg, context)
+    loadVal.addressOperand.set(to: newArg, context)
   }
 }

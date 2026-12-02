@@ -186,6 +186,10 @@ SILValue OSSACanonicalizeGuaranteed::getCanonicalBorrowedDef(SILValue def) {
       case BorrowedValueKind::DereferenceBorrow:
       case BorrowedValueKind::Phi:
       case BorrowedValueKind::BeginApplyToken:
+      // FIXME: A borrow accessor result with a @guaranteed self could be
+      // handled like begin_borrow, but downstream utilities like
+      // filterOuterBorrowUseInsts do not support it yet.
+      case BorrowedValueKind::BorrowAccessor:
         break;
       }
     }
@@ -213,6 +217,7 @@ bool OSSACanonicalizeGuaranteed::computeBorrowLiveness() {
   case BorrowedValueKind::LoadBorrow:
   case BorrowedValueKind::DereferenceBorrow:
   case BorrowedValueKind::Phi:
+  case BorrowedValueKind::BorrowAccessor:
     // TODO: Canonicalize load_borrow scope and phi once consolidateBorrowScope
     // can handle persistentCopies.
     return false;
@@ -303,8 +308,6 @@ bool OSSACanonicalizeGuaranteed::visitBorrowScopeUses(SILValue innerValue,
       // stripped if needed when the outer copy or persistent copy is
       // canonicalized.
       switch (use->getOperandOwnership()) {
-      case OperandOwnership::NonUse:
-        break;
       case OperandOwnership::TrivialUse:
         llvm_unreachable("this operand cannot handle ownership");
 
@@ -360,6 +363,7 @@ bool OSSACanonicalizeGuaranteed::visitBorrowScopeUses(SILValue innerValue,
       case OperandOwnership::DebugUse:
       case OperandOwnership::BitwiseEscape:
       case OperandOwnership::DestroyingConsume:
+      case OperandOwnership::NonUse:
         if (!visitor.visitUse(use)) {
           return false;
         }

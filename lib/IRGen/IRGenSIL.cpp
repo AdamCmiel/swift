@@ -749,8 +749,7 @@ public:
       return;
 
     llvm::IRBuilder<> ZeroInitBuilder(AI->getNextNode());
-    ZeroInitBuilder.SetInsertPoint(getEarliestInsertionPoint()->getParent(),
-                                   getEarliestInsertionPoint()->getIterator());
+    ZeroInitBuilder.SetInsertPoint(getEarliestInsertionPoint()->getIterator());
     // No debug location is how LLVM marks prologue instructions.
     ZeroInitBuilder.SetCurrentDebugLocation(nullptr);
     // note that this memset is before lifetime.start which is Undefined
@@ -1071,6 +1070,9 @@ public:
                          bool IsAnonymous, bool WasMoved,
                          SILDebugInfoExpression *ExprToExtend = nullptr,
                          std::optional<Alignment> Align = std::nullopt) {
+    // Mark the shadow copy code as compiler-generated.
+    ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
+
     // Never emit shadow copies when optimizing, or if already on the stack.  No
     // debug info is emitted for refcounts either
 
@@ -1144,6 +1146,8 @@ public:
                               bool WasMoved,
                               llvm::SmallVectorImpl<llvm::Value *> &copy,
                               SILDebugInfoExpression *ExprToExtend = nullptr) {
+    // Mark the shadow copy code as compiler-generated.
+    ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
     Explosion e = getLoweredExplosion(SILVal);
 
     // Only do this at -O0.
@@ -1197,7 +1201,6 @@ public:
       Alloca =
         LTI.allocateStack(*this, Type, VarInfo.Name + ".debug").getAddress();
       zeroInit(cast<llvm::AllocaInst>(Alloca.getAddress()));
-      ArtificialLocation AutoRestore(Scope, IGM.DebugInfo.get(), Builder);
       LTI.initialize(*this, e, Alloca, false /* isOutlined */);
       auto shadow = Alloca.getAddress();
       // Async functions use the value of the artificial address.
@@ -1250,21 +1253,20 @@ public:
   template <typename StorageType>
   void emitDebugVariableDeclaration(
       StorageType Storage, DebugTypeInfo Ty, SILType SILTy,
-      const SILDebugScope *DS, SILLocation VarLoc, SILDebugVariable VarInfo,
-      bool InCoroContext = false,
+      SILDebugVariable VarInfo, bool InCoroContext = false,
       AddrDbgInstrKind DbgInstrKind = AddrDbgInstrKind::DbgDeclare) {
     assert(IGM.DebugInfo && "debug info not enabled");
 
     if (VarInfo.ArgNo) {
       PrologueLocation AutoRestore(IGM.DebugInfo.get(), Builder);
       IGM.DebugInfo->emitVariableDeclaration(
-          Builder, Storage, Ty, DS, VarLoc, VarInfo, InCoroContext,
+          Builder, Storage, Ty, VarInfo, InCoroContext,
           ArtificialKind::RealValue, DbgInstrKind);
       return;
     }
 
     IGM.DebugInfo->emitVariableDeclaration(
-        Builder, Storage, Ty, DS, VarLoc, VarInfo, InCoroContext,
+        Builder, Storage, Ty, VarInfo, InCoroContext,
         ArtificialKind::RealValue, DbgInstrKind);
   }
 
@@ -1383,6 +1385,9 @@ public:
   }
   void visitUncheckedOwnershipInst(UncheckedOwnershipInst *i) {
     llvm_unreachable("unimplemented");
+  }
+  void visitValueToAddressInst(ValueToAddressInst *i) {
+    llvm_unreachable("value_to_address is removed by AddressLowering");
   }
   void visitMergeIsolationRegionInst(MergeIsolationRegionInst *i) {
     llvm_unreachable("Valid only when ownership is enabled");
@@ -1772,6 +1777,26 @@ public:
                                         SILBasicBlock &_entry,
                                         Explosion &_allParamValues)
       : SyncEntryPointArgumentEmission(_IGF, _entry, _allParamValues){};
+
+  bool requiresIndirectResult(SILType retType) override {
+    return SyncEntryPointArgumentEmission::requiresIndirectResult(retType);
+  }
+  llvm::Value *getIndirectResultForFormallyDirectResult() override {
+    return SyncEntryPointArgumentEmission::
+        getIndirectResultForFormallyDirectResult();
+  }
+  llvm::Value *getIndirectResult(unsigned index) override {
+    return SyncEntryPointArgumentEmission::getIndirectResult(index);
+  }
+  llvm::Value *
+  getNextPolymorphicParameter(GenericRequirement &requirement) override {
+    return SyncEntryPointArgumentEmission::getNextPolymorphicParameter(
+        requirement);
+  }
+  llvm::Value *getNextPolymorphicParameterAsMetadata() override {
+    return SyncEntryPointArgumentEmission::
+        getNextPolymorphicParameterAsMetadata();
+  }
 };
 
 class SyncNativeCCEntryPointArgumentEmission final
@@ -1782,6 +1807,26 @@ public:
                                          SILBasicBlock &_entry,
                                          Explosion &_allParamValues)
       : SyncEntryPointArgumentEmission(_IGF, _entry, _allParamValues){};
+
+  bool requiresIndirectResult(SILType retType) override {
+    return SyncEntryPointArgumentEmission::requiresIndirectResult(retType);
+  }
+  llvm::Value *getIndirectResultForFormallyDirectResult() override {
+    return SyncEntryPointArgumentEmission::
+        getIndirectResultForFormallyDirectResult();
+  }
+  llvm::Value *getIndirectResult(unsigned index) override {
+    return SyncEntryPointArgumentEmission::getIndirectResult(index);
+  }
+  llvm::Value *
+  getNextPolymorphicParameter(GenericRequirement &requirement) override {
+    return SyncEntryPointArgumentEmission::getNextPolymorphicParameter(
+        requirement);
+  }
+  llvm::Value *getNextPolymorphicParameterAsMetadata() override {
+    return SyncEntryPointArgumentEmission::
+        getNextPolymorphicParameterAsMetadata();
+  }
 
   llvm::Value *getCallerErrorResultArgument() override {
     return allParamValues.takeLast();
@@ -1807,13 +1852,6 @@ public:
   llvm::Value *getCoroutineAllocator() override {
     return allParamValues.claimNext();
   }
-
-public:
-  using SyncEntryPointArgumentEmission::requiresIndirectResult;
-  using SyncEntryPointArgumentEmission::getIndirectResultForFormallyDirectResult;
-  using SyncEntryPointArgumentEmission::getIndirectResult;
-  using SyncEntryPointArgumentEmission::getNextPolymorphicParameterAsMetadata;
-  using SyncEntryPointArgumentEmission::getNextPolymorphicParameter;
 };
 
 class AsyncNativeCCEntryPointArgumentEmission final
@@ -2781,6 +2819,10 @@ void IRGenModule::emitSILFunction(SILFunction *f) {
     diags.diagnose(f->getLocation().getSourceLoc(), diag::ir_function_redefinition_external, llvmF->getName());
     return;
   }
+
+  // Mark as llvm.used if @used.
+  if (f->markedAsUsed())
+    addUsedGlobal(llvmF);
 
   IRGenSILFunction(*this, f, llvmF).emitSILFunction();
 
@@ -4215,7 +4257,7 @@ void IRGenSILFunction::visitFullApplySite(FullApplySite site) {
     if (IGM.getOptions().UseProfilingMarkerThunks &&
         isa<FunctionRefInst>(site.getCallee()) &&
         !site.getOrigCalleeType()->isAsync() &&
-        subMap.hasAnySubstitutableParams() &&
+        subMap.isEffectivelyGeneric() &&
         !subMap.getRecursiveProperties().hasPrimaryArchetype()) {
       emission->useProfilingThunk();
     }
@@ -6281,8 +6323,15 @@ void IRGenSILFunction::emitErrorResultVar(CanSILFunctionType FnTy,
   // swifterror in a register.
   if (IGM.ShouldUseSwiftError)
     return;
-  auto ErrorResultSlot = getCalleeErrorResultSlot(IGM.silConv.getSILType(
-      ErrorInfo, FnTy, IGM.getMaximalTypeExpansionContext()), false);
+  // The shadow variable describes the thrown value as two dereferences of the
+  // error result slot, which is only correct for an 'any Error' pointer. A
+  // typed error is never stored behind that pointer, so don't describe one.
+  SILFunctionConventions fnConv(FnTy, IGM.silConv);
+  if (fnConv.isTypedError())
+    return;
+  auto ErrorResultSlot = getCalleeErrorResultSlot(
+      fnConv.getSILType(ErrorInfo, IGM.getMaximalTypeExpansionContext()),
+      fnConv.isTypedError());
   auto Var = DbgValue->getVarInfo();
   assert(Var && "error result without debug info");
   auto Storage =
@@ -6300,8 +6349,7 @@ void IRGenSILFunction::emitErrorResultVar(CanSILFunctionType FnTy,
   auto DbgTy = DebugTypeInfo::getErrorResult(
       ErrorInfo.getReturnValueType(IGM.getSILModule(), FnTy,
                                    IGM.getMaximalTypeExpansionContext()),IGM);
-  IGM.DebugInfo->emitVariableDeclaration(Builder, Storage, DbgTy,
-                                         getDebugScope(), {}, *Var,
+  IGM.DebugInfo->emitVariableDeclaration(Builder, Storage, DbgTy, *Var,
                                          /*InCoroContext=*/false, ArtificialValue);
 }
 
@@ -6309,8 +6357,8 @@ void IRGenSILFunction::emitErrorResultVar(CanSILFunctionType FnTy,
 /// async function and thus may get allocated in the coroutine context. These
 /// variables need to be marked with the Coro flag, so LLVM's CoroSplit pass can
 /// recognize them.
-static bool InCoroContext(SILFunction &f, SILInstruction &i) {
-  return f.isAsync() && !i.getDebugScope()->InlinedCallSite;
+static bool InCoroContext(SILFunction &f, const SILDebugScope *varScope) {
+  return f.isAsync() && !varScope->InlinedCallSite;
 }
 
 /// Salvage an LLVM instruction emitted within a debug reconstruction block.
@@ -6350,14 +6398,14 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
   // If there is a debug reconstruction block, the debug_value operand isn't
   // the value of the variable.
   SILValue SILVal = DebugBB ? SILValue() : i->getSingleOperand();
-  if (i->getDebugScope()->getInlinedFunction()->isTransparent())
+  auto VarInfo = i->getCompleteVarInfo();
+  if (VarInfo.Scope->getInlinedFunction()->isTransparent())
     return;
 
-  auto VarInfo = i->getCompleteVarInfo();
   if (SILVal && isa<SILUndef>(SILVal) && VarInfo.isErrorVariable()) {
     // We cannot track the location of inlined error arguments because it has no
     // representation in SIL.
-    if (!SILVal->getType().isAddress() && !i->getDebugScope()->InlinedCallSite) {
+    if (!SILVal->getType().isAddress() && !VarInfo.Scope->InlinedCallSite) {
       auto funcTy = CurSILFn->getLoweredFunctionType();
       emitErrorResultVar(funcTy, funcTy->getErrorResult(), i);
     }
@@ -6367,7 +6415,7 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
     if (!i->usesMoveableValueDebugInfo())
       return;
   }
-  bool IsInCoro = InCoroContext(*CurSILFn, *i);
+  bool IsInCoro = InCoroContext(*CurSILFn, VarInfo.Scope);
 
   bool IsAnonymous = false;
   VarInfo.Name = getVarName(i, IsAnonymous);
@@ -6462,7 +6510,7 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
 
     Copy.emplace_back(emitShadowCopyIfNeeded(
         Storage, TI.getStorageType(),
-        i->getDebugScope(), VarInfo, IsAnonymous,
+        VarInfo.Scope, VarInfo, IsAnonymous,
         i->usesMoveableValueDebugInfo(), &VarInfo.DIExpr));
   } else if (SILVal->getType().isAddress()) {
     auto &TI = getTypeInfo(SILVal->getType());
@@ -6471,10 +6519,10 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
 
     Copy.emplace_back(emitShadowCopyIfNeeded(
         Storage, TI.getStorageType(),
-        i->getDebugScope(), VarInfo, IsAnonymous,
+        VarInfo.Scope, VarInfo, IsAnonymous,
         i->usesMoveableValueDebugInfo(), &VarInfo.DIExpr));
   } else {
-    emitShadowCopyIfNeeded(SILVal, i->getDebugScope(), VarInfo, IsAnonymous,
+    emitShadowCopyIfNeeded(SILVal, VarInfo.Scope, VarInfo, IsAnonymous,
                            i->usesMoveableValueDebugInfo(), Copy,
                            &VarInfo.DIExpr);
   }
@@ -6484,8 +6532,8 @@ void IRGenSILFunction::visitDebugValueInst(DebugValueInst *i) {
     return;
 
   emitDebugVariableDeclaration(
-      Copy, DbgTy, SILTy, i->getDebugScope(), i->getLoc(), VarInfo,
-      IsInCoro, AddrDbgInstrKind(i->usesMoveableValueDebugInfo()));
+      Copy, DbgTy, SILTy, VarInfo, IsInCoro,
+      AddrDbgInstrKind(i->usesMoveableValueDebugInfo()));
 
   // Erase any LLVM instructions emitted by the debug BB. They were only needed
   // to produce the dbg intrinsic; salvage converts references into DWARF exprs.
@@ -6919,8 +6967,8 @@ void IRGenSILFunction::emitDebugInfoBeforeAllocStack(AllocStackInst *i,
                                                      DebugTypeInfo &DbgTy) {
   auto VarInfo = i->getVarInfo();
   if (!VarInfo ||
-      !i->getDebugScope() ||
-      i->getDebugScope()->getInlinedFunction()->isTransparent())
+      !VarInfo->Scope ||
+      VarInfo->Scope->getInlinedFunction()->isTransparent())
     return;
 
   VarDecl *Decl = i->getDecl();
@@ -6953,12 +7001,12 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
                                                     llvm::Value *addr) {
   auto VarInfo = i->getVarInfo();
   if (!VarInfo ||
-      !i->getDebugScope() ||
-      i->getDebugScope()->getInlinedFunction()->isTransparent())
+      !VarInfo->Scope ||
+      VarInfo->Scope->getInlinedFunction()->isTransparent())
     return;
 
   VarDecl *Decl = i->getDecl();
-  auto *DS = i->getDebugScope();
+  auto *DS = VarInfo->Scope;
 
   // Describe the underlying alloca. This way an llvm.dbg.declare intrinsic
   // is used, which is valid for the entire lifetime of the alloca.
@@ -6985,7 +7033,7 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
          isa<llvm::IntrinsicInst>(addr) || isCallToSwiftTaskAlloc(addr) ||
          isCallToMalloc(addr));
 
-  bool IsInCoro = InCoroContext(*CurSILFn, *i);
+  bool IsInCoro = InCoroContext(*CurSILFn, DS);
 
   // For task alloc (swift_task_alloc), the address is itself behind a pointer,
   // so prepend an extra op_deref.
@@ -7025,7 +7073,7 @@ void IRGenSILFunction::emitDebugInfoAfterAllocStack(AllocStackInst *i,
     }
 
     emitDebugVariableDeclaration(
-        addr, DbgTy, SILTy, DS, i->getLoc(), *VarInfo, IsInCoro,
+        addr, DbgTy, SILTy, *VarInfo, IsInCoro,
         AddrDbgInstrKind(i->usesMoveableValueDebugInfo()));
   }
 }
@@ -7080,9 +7128,7 @@ void IRGenSILFunction::visitAllocPackMetadataInst(AllocPackMetadataInst *i) {
 static void
 buildTailArrays(IRGenSILFunction &IGF,
                 SmallVectorImpl<std::pair<SILType, llvm::Value *>> &TailArrays,
-                AllocRefInstBase *ARI) {
-  auto Types = ARI->getTailAllocatedTypes();
-  auto Counts = ARI->getTailAllocatedCounts();
+                ArrayRef<SILType> Types, ArrayRef<Operand> Counts) {
   for (unsigned Idx = 0, NumTypes = Types.size(); Idx < NumTypes; ++Idx) {
     Explosion ElemCount = IGF.getLoweredExplosion(Counts[Idx].get());
     TailArrays.push_back({Types[Idx], ElemCount.claimNext()});
@@ -7102,7 +7148,8 @@ void IRGenSILFunction::visitAllocRefInst(swift::AllocRefInst *i) {
     StackAllocSize = IGM.IRGen.Opts.StackPromotionSizeLimit - EstimatedStackSize;
   }
   SmallVector<std::pair<SILType, llvm::Value *>, 4> TailArrays;
-  buildTailArrays(*this, TailArrays, i);
+  buildTailArrays(*this, TailArrays, i->getTailAllocatedTypes(),
+                  i->getTailAllocatedCounts());
 
   llvm::Value *alloced = emitClassAllocation(*this, i->getType(), i->isObjC(), i->isBare(),
                                              StackAllocSize, TailArrays);
@@ -7132,7 +7179,8 @@ void IRGenSILFunction::visitAllocRefDynamicInst(swift::AllocRefDynamicInst *i) {
   }
 
   SmallVector<std::pair<SILType, llvm::Value *>, 4> TailArrays;
-  buildTailArrays(*this, TailArrays, i);
+  buildTailArrays(*this, TailArrays, i->getTailAllocatedTypes(),
+                  i->getTailAllocatedCounts());
 
   Explosion metadata = getLoweredExplosion(i->getMetatypeOperand());
   auto metadataValue = metadata.claimNext();
@@ -7217,10 +7265,10 @@ void IRGenSILFunction::visitDeallocRefInst(swift::DeallocRefInst *i) {
   // Lower the operand.
   Explosion self = getLoweredExplosion(i->getOperand());
   auto selfValue = self.claimNext();
-  SILValue op = i->getOperand();
-  if (auto *beginDealloc = dyn_cast<BeginDeallocRefInst>(op))
-    op = beginDealloc->getAllocation();
-  auto *ARI = dyn_cast<AllocRefInstBase>(op);
+  // The operand may reach the allocation through begin_dealloc_ref, casts or
+  // phis. StripObjectHeaders looks through these when it marks an object as
+  // [bare], so a bare stack object must not get to emitClassDeallocation.
+  auto *ARI = dyn_cast<AllocRefInstBase>(findReferenceRoot(i->getOperand()));
   if (ARI && StackAllocs.count(ARI)) {
     // We can ignore dealloc_refs for stack allocated objects.
     //
@@ -7232,7 +7280,10 @@ void IRGenSILFunction::visitDeallocRefInst(swift::DeallocRefInst *i) {
     return;
   }
   auto classType = i->getOperand()->getType();
-  emitClassDeallocation(*this, classType, selfValue);
+  SmallVector<std::pair<SILType, llvm::Value *>, 4> TailArrays;
+  buildTailArrays(*this, TailArrays, i->getTailAllocatedTypes(),
+                  i->getTailAllocatedCounts());
+  emitClassDeallocation(*this, classType, selfValue, TailArrays);
 }
 
 void IRGenSILFunction::visitDeallocPartialRefInst(swift::DeallocPartialRefInst *i) {
@@ -7309,7 +7360,7 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
   auto &ti = getTypeInfo(SILTy);
   auto Storage =
       emitShadowCopyIfNeeded(boxWithAddr.getAddressPointer(), ti.getStorageType(),
-                             i->getDebugScope(),
+                             VarInfo->Scope,
                              *VarInfo, IsAnonymous, false /*was moved*/,
                              &VarInfo->DIExpr);
 
@@ -7321,8 +7372,7 @@ void IRGenSILFunction::visitAllocBoxInst(swift::AllocBoxInst *i) {
       {SILDIExprElement::createOperator(SILDIExprOperator::Dereference)});
 
   IGM.DebugInfo->emitVariableDeclaration(
-      Builder, Storage, DbgTy, i->getDebugScope(), i->getLoc(), *VarInfo,
-      InCoroContext(*CurSILFn, *i));
+      Builder, Storage, DbgTy, *VarInfo, InCoroContext(*CurSILFn, VarInfo->Scope));
 }
 
 void IRGenSILFunction::visitProjectBoxInst(swift::ProjectBoxInst *i) {
@@ -7339,6 +7389,50 @@ void IRGenSILFunction::visitProjectBoxInst(swift::ProjectBoxInst *i) {
     auto addr = emitProjectBox(*this, box.claimNext(), boxTy);
     setLoweredAddress(i, addr);
   }
+}
+
+/// The schema Swift uses for a `__ptrauth` field's value outside the field.
+static PointerAuthInfo
+getSwiftSidePointerAuthInfo(IRGenFunction &IGF, VarDecl *field,
+                            SILType fieldAddrType,
+                            llvm::Value *storageAddress) {
+  // Only C function pointers stay signed. Check the Clang type, since some
+  // (e.g. variadic ones) are imported as OpaquePointer.
+  auto clangType = cast<clang::ValueDecl>(field->getClangDecl())->getType();
+  if (!clangType->isFunctionPointerType())
+    return PointerAuthInfo();
+
+  auto &schema = IGF.IGM.getOptions().PointerAuth.FunctionPointers;
+
+  // ClangImporter imports nullable pointers as optional types.
+  SILType valueType = fieldAddrType.getOptionalObjectType();
+  if (!valueType)
+    valueType = fieldAddrType;
+  if (auto fnType = valueType.getAs<SILFunctionType>())
+    return PointerAuthInfo::emit(IGF, schema, storageAddress,
+                                 PointerAuthEntity(fnType));
+
+  // No Swift function type, so the value is signed as in C.
+  if (!schema)
+    return PointerAuthInfo();
+  uint64_t discriminator = 0;
+  switch (schema.getOtherDiscrimination()) {
+  case PointerAuthSchema::Discrimination::None:
+    break;
+  case PointerAuthSchema::Discrimination::Type:
+    discriminator = const_cast<clang::ASTContext &>(IGF.IGM.getClangASTContext())
+                        .getPointerAuthTypeDiscriminator(
+                            clangType->getPointeeType());
+    break;
+  case PointerAuthSchema::Discrimination::Decl:
+    llvm_unreachable("function pointers are not decl-discriminated");
+  case PointerAuthSchema::Discrimination::Constant:
+    discriminator = schema.getConstantDiscrimination();
+    break;
+  }
+  return PointerAuthInfo::emit(
+      IGF, schema, storageAddress,
+      llvm::ConstantInt::get(IGF.IGM.Int64Ty, discriminator));
 }
 
 static ExclusivityFlags getExclusivityAction(SILAccessKind kind) {
@@ -7456,12 +7550,8 @@ void IRGenSILFunction::visitBeginAccessInst(BeginAccessInst *access) {
       Builder.emitBlock(resignNonNull);
       auto oldAuthInfo =
           PointerAuthInfo::emit(*this, pointerAuthQual, pointerToSignedFptr);
-      // ClangImporter imports the c function pointer as an optional type.
-      PointerAuthEntity entity(
-          sea->getType().getOptionalObjectType().getAs<SILFunctionType>());
-      auto newAuthInfo = PointerAuthInfo::emit(
-          *this, IGM.getOptions().PointerAuth.FunctionPointers,
-          pointerToSignedFptr, entity);
+      auto newAuthInfo = getSwiftSidePointerAuthInfo(
+          *this, sea->getField(), sea->getType(), pointerToSignedFptr);
       auto *resignedFptr =
           emitPointerAuthResign(*this, signedFptr, oldAuthInfo, newAuthInfo);
       Builder.CreateStore(resignedFptr, tempAddressToIntPtr,
@@ -7607,13 +7697,10 @@ void IRGenSILFunction::visitEndAccessInst(EndAccessInst *i) {
 
     Builder.emitBlock(resignNonNull);
 
-    // If non-null, resign
-    // ClangImporter imports the c function pointer as an optional type.
-    PointerAuthEntity entity(
-        sea->getType().getOptionalObjectType().getAs<SILFunctionType>());
-    auto oldAuthInfo = PointerAuthInfo::emit(
-        *this, IGM.getOptions().PointerAuth.FunctionPointers,
-        tempAddress, entity);
+    // If non-null, sign or resign.
+    auto oldAuthInfo =
+        getSwiftSidePointerAuthInfo(*this, sea->getField(),
+                                    sea->getType(), tempAddress);
     auto newAuthInfo =
         PointerAuthInfo::emit(*this, pointerAuthQual, pointerToSignedFptr);
     auto *signedFptr = emitPointerAuthResign(*this, tempAddressValue,
@@ -7885,6 +7972,14 @@ static void emitUncheckedValueBitCast(IRGenSILFunction &IGF,
     return;
   }
 
+  // A zero-sized result has no bits to reload. Some such types (e.g. enums
+  // with no or one case) have an unsized storage type, which can't be
+  // allocated.
+  if (outTI.getFixedSize().isZero()) {
+    (void)in.claimAll();
+    return;
+  }
+
   // TODO: We could do bitcasts entirely in the value domain in some cases, but
   // for simplicity, let's just always go through the stack for now.
 
@@ -8012,7 +8107,7 @@ void IRGenSILFunction::visitThinToThickFunctionInst(
   Explosion to;
   to.add(Builder.CreateBitCast(from.claimNext(), IGM.FunctionPtrTy));
   auto fnTy = i->getType().castTo<SILFunctionType>();
-  if (fnTy->isCalledOnce())
+  if (fnTy->isNondeinitable())
     to.add(IGM.getAddrOfExactlyOnceSharedContext());
   else if (fnTy->isTrivialNoEscape())
     to.add(llvm::ConstantPointerNull::get(IGM.OpaquePtrTy));
@@ -8782,6 +8877,12 @@ void IRGenSILFunction::visitPackElementSetInst(PackElementSetInst *i) {
 
 void IRGenSILFunction::visitTuplePackElementAddrInst(
                                                   TuplePackElementAddrInst *i) {
+  if (IGM.Context.LangOpts.hasFeature(Feature::Embedded)) {
+    // This should normally be caught by EmbeddedSwiftDiagnostics.
+    llvm::report_fatal_error(
+        "tuple_pack_element_addr unsupported in embedded Swift: tuple type "
+        "metadata does not contain element offsets");
+  }
   Address tuple = getLoweredAddress(i->getTuple());
   llvm::Value *index = getLoweredSingletonExplosion(i->getIndex());
 
@@ -9402,6 +9503,31 @@ void IRGenSILFunction::visitGetAsyncContinuationAddrInst(
 
 void IRGenSILFunction::visitAwaitAsyncContinuationInst(
     AwaitAsyncContinuationInst *i) {
+  // getSplitContinuationAddr binds a continuation created in another frame
+  // to this one, so the suspension is set up from its operands rather than from
+  // a get_async_continuation in this frame.
+  auto *splitGet = dyn_cast<BuiltinInst>(i->getOperand());
+  if (splitGet && splitGet->getBuiltinInfo().ID ==
+                      BuiltinValueKind::GetSplitContinuationAddr) {
+    llvm::Value *continuation =
+        getLoweredSingletonExplosion(splitGet->getArguments()[0]);
+    Address resumeBuffer = getLoweredAddress(splitGet->getArguments()[1]);
+    SILType resumeTy = splitGet->getArguments()[1]->getType().getObjectType();
+
+    auto *normalDestBB = getLoweredBB(i->getResumeBB()).bb;
+    bool hasError = i->getErrorBB() != nullptr;
+    auto *errorDestBB = hasError ? getLoweredBB(i->getErrorBB()).bb : nullptr;
+    auto *errorPhi = hasError ? getLoweredBB(i->getErrorBB()).phis[0] : nullptr;
+    assert(!hasError || getLoweredBB(i->getErrorBB()).phis.size() == 1 &&
+                            "error basic block should only expect one value");
+
+    // The value is delivered into the resume buffer, so the resume successor
+    // takes no arguments and there is nothing to add to its PHI nodes.
+    emitAwaitSplitContinuation(continuation, resumeBuffer, resumeTy,
+                                  normalDestBB, errorPhi, errorDestBB);
+    return;
+  }
+
   Explosion resumeResult;
 
   bool isIndirect = i->getResumeBB()->args_empty();

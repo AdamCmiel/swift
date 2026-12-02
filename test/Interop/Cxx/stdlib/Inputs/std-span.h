@@ -64,6 +64,14 @@ inline SpanOfInt initSpan(int arr[], size_t size) {
   return SpanOfInt(arr, size);
 }
 
+inline ConstSpanOfInt initConstSpanWithOversizedCount() {
+  return ConstSpanOfInt(iarray, static_cast<size_t>(-1));
+}
+
+inline SpanOfInt initSpanWithOversizedCount() {
+  return SpanOfInt(iarray, static_cast<size_t>(-1));
+}
+
 struct DependsOnSelf {
   std::vector<int> v;
   __attribute__((swift_name("get()")))
@@ -74,7 +82,7 @@ struct DependsOnSelf {
 // CHECK:     struct DependsOnSelf {
 // CHECK:       @safe borrowing func get() -> ConstSpanOfInt
 // CHECK-LEGACY:       @_lifetime(borrow self)
-// CHECK-LEGACY-NEXT:  @safe @_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public borrowing func get() -> Span<CInt>
+// CHECK-LEGACY-NEXT:  @safe @_alwaysEmitIntoClient @inline(always) @_addressableSelf @_disfavoredOverload public borrowing func get() -> Span<CInt>
 // CHECK:     }
 
 inline struct SpanBox getStructSpanBox() { return {iarray, iarray, sarray, sarray}; }
@@ -117,7 +125,7 @@ inline ConstSpanOfInt funcWithSafeWrapper3(const VecOfInt &v
 // CHECK-LEGACY-NEXT: /// This is an auto-generated wrapper for safer interop
 // CHECK-LEGACY-NEXT: @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *)
 // CHECK-LEGACY-NEXT: @_lifetime(borrow v)
-// CHECK-LEGACY-NEXT: @_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func funcWithSafeWrapper3(_ v: borrowing VecOfInt) -> Span<CInt>
+// CHECK-LEGACY-NEXT: @_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func funcWithSafeWrapper3(_ v: borrowing @_addressable VecOfInt) -> Span<CInt>
 
 struct X {
   inline void methodWithSafeWrapper(ConstSpanOfInt s [[clang::noescape]]) {}
@@ -159,7 +167,7 @@ inline const int * __counted_by(len) mixedFuncWithSafeWrapper2(const VecOfInt &v
 // CHECK-LEGACY-NEXT: /// This is an auto-generated wrapper for safer interop
 // CHECK-LEGACY-NEXT: @available(visionOS 1.0, tvOS 12.2, watchOS 5.2, iOS 12.2, macOS 10.14.4, *)
 // CHECK-LEGACY-NEXT: @_lifetime(borrow v)
-// CHECK-LEGACY-NEXT: @_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func mixedFuncWithSafeWrapper2(_ v: borrowing VecOfInt, _ len: CInt) -> Span<CInt>
+// CHECK-LEGACY-NEXT: @_alwaysEmitIntoClient @inline(always) @_disfavoredOverload public func mixedFuncWithSafeWrapper2(_ v: borrowing @_addressable VecOfInt, _ len: CInt) -> Span<CInt>
 
 inline void mixedFuncWithSafeWrapper3(ConstSpanOfInt s [[clang::noescape]],
                                       int * __counted_by(len) p, int len) {}

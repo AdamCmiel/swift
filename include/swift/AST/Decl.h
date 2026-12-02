@@ -70,6 +70,7 @@ namespace swift {
   enum class AccessSemantics : unsigned char;
   class AccessorDecl;
   class ApplyExpr;
+  class AvailabilityQuery;
   class AvailabilityRange;
   class AvailabilityDomain;
   class GenericEnvironment;
@@ -463,15 +464,11 @@ protected:
     /// Whether 'static' or 'class' was used.
     StaticSpelling : 2,
 
-    : NumPadBits,
-
     /// The number of pattern binding declarations.
     NumPatternEntries : 16
   );
   
   SWIFT_INLINE_BITFIELD_FULL(EnumCaseDecl, Decl, 32,
-    : NumPadBits,
-
     /// The number of tail-allocated element pointers.
     NumElements : 32
   );
@@ -636,15 +633,16 @@ protected:
   SWIFT_INLINE_BITFIELD_EMPTY(TypeDecl, ValueDecl);
 
   SWIFT_INLINE_BITFIELD_FULL(GenericTypeParamDecl, TypeDecl, 16+16+3+1,
-    Depth : 16,
-    Index : 16,
     ParamKind : 3,
 
     /// Whether this generic parameter represents an opaque type.
-    IsOpaqueType : 1
+    IsOpaqueType : 1,
+
+    Depth : 16,
+    Index : 16
   );
 
-  SWIFT_INLINE_BITFIELD_FULL(AssociatedTypeDecl, TypeDecl, 1,
+  SWIFT_INLINE_BITFIELD(AssociatedTypeDecl, TypeDecl, 1,
     /// Whether we have computed the default type.
     IsDefaultDefinitionTypeComputed : 1
   );
@@ -658,7 +656,7 @@ protected:
     IsDebuggerAlias : 1
   );
 
-  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1,
+  SWIFT_INLINE_BITFIELD(NominalTypeDecl, GenericTypeDecl, 1+1+1+1+1+1,
     /// Whether we have already added implicitly-defined initializers
     /// to this declaration.
     AddedImplicitInitializers : 1,
@@ -673,7 +671,10 @@ protected:
     HasDestructorComputed : 1,
 
     /// Whether we have a user-defined deinit.
-    HasDestructor : 1
+    HasDestructor : 1,
+
+    /// Whether this type exposes a foreign type that Swift code must not use.
+    NoExposedUnusableForeignTypes : 1
   );
 
   SWIFT_INLINE_BITFIELD_FULL(ProtocolDecl, NominalTypeDecl, 1+1+1+1+1+1+1+1+1+1+1+1+1+1+1+8,
@@ -723,8 +724,6 @@ protected:
 
     /// Whether we've computed the protocol requirements list yet.
     ProtocolRequirementsValid : 1,
-
-    : NumPadBits,
 
     /// If this is a compiler-known protocol, this will be a KnownProtocolKind
     /// value, plus one. Otherwise, it will be 0.
@@ -895,6 +894,11 @@ protected:
   SWIFT_INLINE_BITFIELD(MissingMemberDecl, Decl, 1+2,
     NumberOfFieldOffsetVectorEntries : 1,
     NumberOfVTableEntries : 2
+  );
+
+  SWIFT_INLINE_BITFIELD(TopLevelCodeDecl, Decl, 1,
+    /// Whether we've assigned discriminators for the body.
+    HasBodyDiscriminators : 1
   );
 
   } Bits;
@@ -1232,6 +1236,19 @@ public:
 
   /// Returns true if the decl has a valid and active `@backDeployed` attribute.
   bool isBackDeployed() const;
+
+  /// Whether this declaration, nested in a back-deployed type, is annotated
+  /// as only available within \p backDeployedRange, where the type's defining
+  /// module provides the type, on the primary target or on the target variant.
+  /// Such a declaration isn't back-deployed along with the type.
+  bool isOnlyAvailableWithinBackDeployedRange(
+      AvailabilityRange backDeployedRange, bool forTargetVariant = false) const;
+
+  /// The query that determines at runtime whether the original of this
+  /// back-deployed declaration is available, accounting for both the primary
+  /// target and the target variant, or \c std::nullopt if this declaration
+  /// isn't back-deployed.
+  std::optional<AvailabilityQuery> getBackDeploymentAvailabilityQuery() const;
 
   /// Returns the starting location of the entire declaration.
   SourceLoc getStartLoc() const { return getSourceRange().Start; }
@@ -1798,6 +1815,9 @@ public:
   /// getGenericParams() this will not synthesize generic parameters for
   /// extensions, protocols and certain type aliases.
   GenericParamList *getParsedGenericParams() const;
+
+  /// Whether this context has generic parameters written in source.
+  bool hasParsedGenericParamList() const { return getParsedGenericParams(); }
 
   /// Determine whether this context has generic parameters
   /// of its own.
@@ -2824,6 +2844,11 @@ public:
     return getPatternList()[i].getOriginalInitRange();
   }
 
+  /// Retrieve the SourceRange for the pattern binding entry at a given index.
+  SourceRange getEntrySourceRange(unsigned i) const {
+    return getPatternList()[i].getSourceRange();
+  }
+
   void setInit(unsigned i, Expr *E) {
     getMutablePatternList()[i].setInit(E);
   }
@@ -2988,14 +3013,29 @@ class TopLevelCodeDecl : public DeclContext, public Decl {
   BraceStmt *Body;
   SourceLoc getLocFromSource() const { return getStartLoc(); }
   friend class Decl;
+
+  // Caching for BodyDiscriminatorsRequest.
+  friend class BodyDiscriminatorsRequest;
+  bool bodyHasDiscriminators() const {
+    return Bits.TopLevelCodeDecl.HasBodyDiscriminators;
+  }
+  void setBodyHasDiscriminators(bool value = true) {
+    Bits.TopLevelCodeDecl.HasBodyDiscriminators = value;
+  }
+
 public:
   TopLevelCodeDecl(DeclContext *Parent, BraceStmt *Body = nullptr)
-    : DeclContext(DeclContextKind::TopLevelCodeDecl, Parent),
-      Decl(DeclKind::TopLevelCode, Parent),
-      Body(Body) {}
+      : DeclContext(DeclContextKind::TopLevelCodeDecl, Parent),
+        Decl(DeclKind::TopLevelCode, Parent), Body(Body) {
+    Bits.TopLevelCodeDecl.HasBodyDiscriminators = false;
+  }
 
   BraceStmt *getBody() const { return Body; }
-  void setBody(BraceStmt *b) { Body = b; }
+  void setBody(BraceStmt *b, bool resetDiscriminators = false) {
+    Body = b;
+    if (resetDiscriminators)
+      setBodyHasDiscriminators(false);
+  }
 
   SourceLoc getStartLoc() const;
   SourceRange getSourceRange() const;
@@ -3608,7 +3648,7 @@ public:
   /// Get the representative for this value's opaque result type, if it has one.
   /// Returns a `TypeRepr` instead of an `OpaqueReturnTypeRepr` because 'some'
   /// types might appear in one or more structural positions, e.g.  (some P,
-  /// some Q), or we might have a `NamedOpaqueReturnTypeRepr`.
+  /// some Q).
   TypeRepr *getOpaqueResultTypeRepr() const;
 
   /// Get the representative for this value's result type, if it has one.
@@ -4698,6 +4738,7 @@ protected:
     Bits.NominalTypeDecl.IsComputingSemanticMembers = false;
     Bits.NominalTypeDecl.HasDestructorComputed = false;
     Bits.NominalTypeDecl.HasDestructor = false;
+    Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = false;
     ExtensionGeneration = 0;
   }
 
@@ -4740,6 +4781,19 @@ public:
   /// is built resiliently.
   bool isResilient() const;
 
+  /// Whether this is a back-deployed struct or enum from a module other than
+  /// the one being compiled, and the deployment target doesn't guarantee that
+  /// its module provides it, so that the module being compiled emits its own
+  /// copy of the type's metadata and conformances.
+  bool isBackDeployedIntoClient() const;
+
+  /// Whether the module being compiled emits its own copy of a conformance of
+  /// this type that is declared in \p conformanceDC: that is, this type is
+  /// back-deployed into the client (\c isBackDeployedIntoClient), and the
+  /// conformance is declared alongside it, in the same module, and isn't only
+  /// available where that module provides the type.
+  bool emitsConformanceIntoClient(const DeclContext *conformanceDC) const;
+
   /// True if the decl is resilient AND also its defining module does
   /// _not_ allow non-resilient access; the module can allow such access
   /// if package optimization is enabled so its client modules within the
@@ -4774,6 +4828,15 @@ public:
   /// Note that we have attempted to add implicit initializers.
   void setAddedImplicitInitializers() {
     Bits.NominalTypeDecl.AddedImplicitInitializers = true;
+  }
+
+  /// Whether this type is known not to expose an unusable foreign type.
+  bool hasNoExposedUnusableForeignTypes() const {
+    return Bits.NominalTypeDecl.NoExposedUnusableForeignTypes;
+  }
+
+  void setNoExposedUnusableForeignTypes() {
+    Bits.NominalTypeDecl.NoExposedUnusableForeignTypes = true;
   }
 
   /// getDeclaredType - Retrieve the type declared by this entity, without
@@ -5518,6 +5581,10 @@ public:
   /// Retrieve the ClassDecl for the superclass of this class, or null if there
   /// is no superclass.
   ClassDecl *getSuperclassDecl() const;
+
+  /// The `@_tailAllocated` attribute of this class or of its nearest superclass
+  /// that has one, and the class it is attached to; {nullptr, nullptr} if none.
+  std::pair<TailAllocatedAttr *, ClassDecl *> getTailAllocatedAttr() const;
 
   /// Check if this class is a superclass or equal to the given class.
   bool isSuperclassOf(const ClassDecl *other) const;
@@ -6443,6 +6510,11 @@ public:
   /// it.
   bool hasStorage() const;
 
+  void setHasStorage(bool hasStorage) {
+    LazySemanticInfo.HasStorage = hasStorage;
+    LazySemanticInfo.HasStorageComputed = true;
+  }
+
   /// Return true if this is a VarDecl that has init accessor associated
   /// with it.
   bool hasInitAccessor() const;
@@ -6475,6 +6547,7 @@ public:
       case StorageMutability::Initializable:
         return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Determine the mutability of this storage declaration when
@@ -6508,6 +6581,7 @@ public:
       case StorageMutability::Initializable:
         return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Does this storage declaration have explicitly-defined accessors
@@ -6843,6 +6917,7 @@ public:
     case VarDecl::Introducer::Borrowing:
       return "_borrowing";
     }
+    llvm_unreachable("covered switch");
   }
 
 protected:
@@ -7078,6 +7153,12 @@ public:
   StringRef getIntroducerStringRef() const {
     return getIntroducerStringRef(getIntroducer());
   }
+
+  /// Returns the ownership that binding this variable requires of the value
+  /// that its pattern matches, or \c std::nullopt if the binding works with
+  /// whatever ownership the match as a whole has, as a `let` binding does.
+  /// See \c Pattern::getOwnership().
+  std::optional<LoweredOwnership> getBindingOwnership() const;
 
   CaptureListExpr *getParentCaptureList() const {
     if (!Parent)
@@ -7596,6 +7677,10 @@ public:
   /// Whether this parameter has a caller-side default argument expression
   /// such as the magic literal \c #function.
   bool hasCallerSideDefaultExpr() const;
+
+  /// Whether this parameter's default argument is evaluated by a generator
+  /// function, rather than at the call site or by an overridden declaration.
+  bool hasDefaultArgumentGenerator() const;
 
   /// Retrieve the fully type-checked default argument expression for this
   /// parameter, or \c nullptr if there is no default expression.
@@ -8275,7 +8360,21 @@ protected:
     unsigned NeedsNewVTableEntryComputed : 1;
     unsigned NeedsNewVTableEntry : 1;
     unsigned NoLifetimeDependenceInfo : 1;
+
+    /// Whether we've assigned discriminators for a function body.
+    /// NOTE: This should really be a bit on AbstractFunctionDecl, but that
+    /// bitfield is full.
+    unsigned HasBodyDiscriminators : 1;
   } LazySemanticInfo = { };
+
+  // Caching for BodyDiscriminatorsRequest.
+  friend class BodyDiscriminatorsRequest;
+  bool bodyHasDiscriminators() const {
+    return LazySemanticInfo.HasBodyDiscriminators;
+  }
+  void setBodyHasDiscriminators(bool value = true) {
+    LazySemanticInfo.HasBodyDiscriminators = value;
+  }
 
   AbstractFunctionDecl(DeclKind Kind, DeclContext *Parent, DeclName Name,
                        SourceLoc NameLoc, bool Async, SourceLoc AsyncLoc,
@@ -8515,6 +8614,12 @@ public:
     BodyAndFP.setFingerprint(fp);
   }
 
+  /// Record the fingerprint of the tokens of the parsed body, for a body whose
+  /// parsed form has already been provided.
+  void setBodyFingerprint(std::optional<Fingerprint> fp) {
+    BodyAndFP.setFingerprint(fp);
+  }
+
   /// Was there a nested type declaration detected when parsing this
   /// function was skipped?
   bool hasNestedTypeDeclarations() const {
@@ -8740,10 +8845,20 @@ public:
   /// instance method.
   bool isObjCInstanceMethod() const;
 
+  /// Whether this is a top-level (module-scope) function with @objc (SE-0495).
+  bool isObjCGlobalFunction() const;
+
   /// Get the foreign language targeted by a @c-style attribute, if any.
   /// Used to abstract away the change in meaning of @c vs @_cdecl while
   /// formalizing the attribute.
   std::optional<ForeignLanguage> getCDeclKind() const;
+
+  /// Whether this function's signature includes types that require Objective-C
+  /// bridging (e.g. String <-> NSString). Used by @objc global functions to
+  /// decide between the @c single-symbol model and the @_cdecl thunk model.
+  /// This always examines the declaration's interface types; substitutions at
+  /// a use site must not change the declaration's entry-point model.
+  bool signatureRequiresObjCBridging() const;
 
   /// Determine whether the name of an argument is an API name by default
   /// depending on the function context.
@@ -9439,7 +9554,6 @@ public:
 
   /// Returns the string for the base name, or "_" if this is unnamed.
   StringRef getNameStr() const {
-    assert(!getName().isSpecial() && "Cannot get string for special names");
     return hasName() ? getBaseIdentifier().str() : "_";
   }
 

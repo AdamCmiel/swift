@@ -131,14 +131,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.asNominalTypeDecl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.asNominalTypeDecl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -165,14 +160,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -200,14 +190,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -235,14 +220,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -272,14 +252,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -327,14 +302,9 @@ extension ASTGenVisitor {
     )
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
-    let members = self.withDeclContext(decl.asDeclContext) {
-      self.generate(memberBlockItemList: node.memberBlock.members)
+    self.generateMembers(of: node, decl: decl.asDecl, declContext: decl.asDeclContext) {
+      decl.setParsedMembers($0, fingerprint: $1)
     }
-    let fp = self.generateFingerprint(declGroup: node)
-    decl.setParsedMembers(
-      members.lazy.bridgedArray(in: self),
-      fingerprint: fp.bridged
-    )
 
     return decl
   }
@@ -468,8 +438,8 @@ extension ASTGenVisitor {
     accessor.remapLegacyCoroutineAccessorIfEnabled()
     accessor.asDecl.attachParsedAttrs(attrs)
     if let body = node.body {
-      self.withDeclContext(accessor.asDeclContext) {
-        accessor.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: accessor.asDecl, declContext: accessor.asDeclContext) {
+        accessor.setParsedBody($0)
       }
     }
     return accessor
@@ -506,15 +476,8 @@ extension ASTGenVisitor {
         throwsSpecifierLoc: nil,
         thrownType: nil
       )
-      self.withDeclContext(accessor.asDeclContext) {
-        let brace = BridgedBraceStmt.createParsed(
-          self.ctx,
-          lBraceLoc: leftBrace,
-          elements: self.generate(codeBlockItemList: codeBlock).lazy.bridgedArray(in: self),
-          rBraceLoc: rightBrace
-        )
-        accessor.setParsedBody(brace)
-      }
+      self.attachImplicitGetterBody(
+        accessorBlock, items: codeBlock, leftBrace: leftBrace, rightBrace: rightBrace, to: accessor)
       return BridgedAccessorRecord(
         lBraceLoc: leftBrace,
         accessors: CollectionOfOne(accessor).bridgedArray(in: self),
@@ -617,7 +580,9 @@ extension ASTGenVisitor {
     return entries.reversed().bridgedArray(in: self)
   }
 
-  func generate(variableDecl node: VariableDeclSyntax) -> BridgedDecl? {
+  /// - Parameter isABIOnly: Whether `node` is the counterpart in an `@abi`
+  ///   attribute.
+  func generate(variableDecl node: VariableDeclSyntax, isABIOnly: Bool = false) -> BridgedDecl? {
     let attrs = self.generateDeclAttributes(node, allowStatic: true)
     let introducer: BridgedVarDeclIntroducer
     switch node.bindingSpecifier.rawText {
@@ -633,13 +598,14 @@ extension ASTGenVisitor {
     }
 
     // @const/@section globals are not top-level, per SE-0492.
-    // We follow the same rule for @_extern.
+    // We follow the same rule for @_extern. The counterpart in an @abi
+    // attribute is not executable code, either.
     let isConst = attrs.attributes.hasAttribute(.Section)
       || attrs.attributes.hasAttribute(.ConstVal)
       || attrs.attributes.hasAttribute(.Extern)
 
     let topLevelDecl: BridgedTopLevelCodeDecl?
-    if self.declContext.isModuleScopeContext, self.declContext.parentSourceFile.isScriptMode, !isConst {
+    if self.declContext.isModuleScopeContext, self.declContext.parentSourceFile.isScriptMode, !isConst, !isABIOnly {
       topLevelDecl = BridgedTopLevelCodeDecl.create(self.ctx, declContext: self.declContext)
     } else {
       topLevelDecl = nil
@@ -793,8 +759,8 @@ extension ASTGenVisitor {
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 
@@ -835,8 +801,8 @@ extension ASTGenVisitor {
     }
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 
@@ -854,8 +820,8 @@ extension ASTGenVisitor {
     decl.asDecl.attachParsedAttrs(attrs.attributes)
 
     if let body = node.body {
-      self.withDeclContext(decl.asDeclContext) {
-        decl.setParsedBody(self.generate(codeBlock: body))
+      self.attachBody(body, to: decl.asDecl, declContext: decl.asDeclContext) {
+        decl.setParsedBody($0)
       }
     }
 

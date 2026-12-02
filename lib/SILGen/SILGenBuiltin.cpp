@@ -24,6 +24,7 @@
 #include "ResultPlan.h"
 #include "SILGenFunction.h"
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/AvailabilityContext.h"
 #include "swift/AST/Builtins.h"
 #include "swift/AST/DiagnosticsSIL.h"
 #include "swift/AST/DistributedDecl.h"
@@ -1264,6 +1265,31 @@ static ManagedValue emitBuiltinAllocWithTailElems(SILGenFunction &SGF,
     ElemTypes.push_back(SGF.getLoweredType(replacementTypes[Idx+1]->
                                           getCanonicalType()).getObjectType());
   }
+  // A class with @_tailAllocated is deallocated with its attribute's element
+  // types, so it must be allocated with them, lowered the same way.
+  SmallVector<CanType, 4> AttrFormalTypes;
+  SmallVector<SILType, 4> AttrTypes;
+  if (SGF.getTailAllocatedElementTypes(RefType.getASTType(), AttrFormalTypes,
+                                       AttrTypes)) {
+    bool matches = AttrFormalTypes.size() == NumTailTypes;
+    for (unsigned Idx = 0; matches && Idx < NumTailTypes; ++Idx)
+      matches =
+          AttrFormalTypes[Idx] == replacementTypes[Idx + 1]->getCanonicalType();
+    if (matches) {
+      // Use the attribute's types, lowered with the class's generic abstraction
+      // like stored properties: that's how the elements are stored and how the
+      // deinit's dealloc_ref names them. The stdlib's generic uses get these
+      // types anyway, but a concrete call lowered directly could differ (e.g. a
+      // zero-size @thin metatype instead of a @thick one).
+      ElemTypes.assign(AttrTypes.begin(), AttrTypes.end());
+    } else {
+      SGF.SGM.diagnose(loc, diag::tail_allocated_wrong_element_types,
+                       RefType.getASTType());
+      // Keep the SIL valid for the verifier; compilation fails anyway.
+      ElemTypes.clear();
+      Counts.clear();
+    }
+  }
   ManagedValue Metatype = args[0];
   if (isa<MetatypeInst>(Metatype)) {
     auto InstanceType =
@@ -1742,15 +1768,21 @@ enum class CreateTaskOptions {
   /// The builtin has optional arguments for everything.
   OptionalEverything = 0x1,
 
-  /// The builtin is for a DiscardingTaskGroup and so expects the function
-  /// to return Void.
-  Discarding = 0x2,
+  /// The builtin is for a discarding task, which has no result.
+  /// Expects the operation to return Void.
+  DiscardingResult = 0x2,
 
   /// The builtin has a non-optional TaskGroup argument.
   TaskGroup = 0x4,
 
   /// The builtin has a non-optional TaskExecutor argument.
   TaskExecutor = 0x8,
+
+  /// The task's operation is a synchronous function,
+  /// i.e. the operation cannot ever suspend.
+  ///
+  /// For now, only a non-throwing '() -> ()' operation is supported.
+  SynchronousOperation = 0x10,
 };
 
 /// Emit SIL for the various createAsyncTask builtins.
@@ -1759,7 +1791,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
                                         PreparedArguments &&preparedArgs,
                                         OptionSet<CreateTaskOptions> options) {
 #ifndef NDEBUG
-  if (options & CreateTaskOptions::Discarding) {
+  if (options & CreateTaskOptions::DiscardingResult) {
     assert(!subs);
   } else {
     assert(subs && subs.getReplacementTypes().size() == 1);
@@ -1840,7 +1872,7 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
 
   auto functionValue = [&] {
     // No reabstraction required.
-    if (options & CreateTaskOptions::Discarding) {
+    if (options & CreateTaskOptions::DiscardingResult) {
       return nextArg().getAsSingleValue(SGF);
     }
 
@@ -1886,6 +1918,10 @@ static ManagedValue emitCreateAsyncTask(SILGenFunction &SGF, SILLocation loc,
     return std::move(fnArg).getConverted(SGF, conversion);
   }();
 
+  assert(bool(options & CreateTaskOptions::SynchronousOperation) ==
+             !functionValue.getType().castTo<SILFunctionType>()->isAsync() &&
+         "only a synchronous discarding task has a synchronous operation");
+
   assert(nextArgIdx == args.size() && "didn't exhaust builtin arguments?");
 
   SILValue builtinArgs[] = {
@@ -1918,7 +1954,7 @@ static ManagedValue emitBuiltinCreateAsyncDiscardingTaskInGroup(
     SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
-      { CreateTaskOptions::TaskGroup, CreateTaskOptions::Discarding });
+      { CreateTaskOptions::TaskGroup, CreateTaskOptions::DiscardingResult });
 }
 
 // Emit SIL for the named builtin: createAsyncTaskWithExecutor.
@@ -1943,7 +1979,7 @@ static ManagedValue emitBuiltinCreateAsyncDiscardingTaskInGroupWithExecutor(
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
       { CreateTaskOptions::TaskGroup, CreateTaskOptions::TaskExecutor,
-        CreateTaskOptions::Discarding });
+        CreateTaskOptions::DiscardingResult });
 }
 
 // Emit SIL for the named builtin: createAsyncTask.
@@ -1967,7 +2003,37 @@ static ManagedValue emitBuiltinCreateDiscardingTask(
     PreparedArguments &&args, SGFContext C) {
   return emitCreateAsyncTask(SGF, loc, subs, std::move(args),
       { CreateTaskOptions::OptionalEverything,
-        CreateTaskOptions::Discarding });
+                  CreateTaskOptions::DiscardingResult });
+}
+
+// Emit SIL for the named builtin: createSynchronousDiscardingTask.
+//
+// This emits a 'createAsyncTask' SIL builtin with a synchronous,
+// non-throwing, Void-returning operation.
+static ManagedValue emitBuiltinCreateSynchronousDiscardingTask(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    PreparedArguments &&preparedArgs, SGFContext C) {
+  ASTContext &ctx = SGF.getASTContext();
+
+  // Older runtimes treat the operation as an async function, so the builtin
+  // must be used where the synchronous operation task availability holds
+  if (!ctx.LangOpts.hasFeature(Feature::Embedded) &&
+      !ctx.LangOpts.DisableAvailabilityChecking &&
+      loc.getSourceLoc().isValid()) {
+    auto availability =
+        AvailabilityContext::forLocation(loc.getSourceLoc(), SGF.FunctionDC);
+    if (!availability.getPlatformRange().isContainedIn(
+            ctx.getSynchronousOperationTaskAvailability())) {
+      SGF.SGM.diagnose(loc, diag::invalid_sil_builtin,
+                       "Builtin.createSynchronousDiscardingTask requires the "
+                       "synchronous operation task availability (Swift 6.5)");
+    }
+  }
+
+  return emitCreateAsyncTask(SGF, loc, subs, std::move(preparedArgs),
+                             {CreateTaskOptions::OptionalEverything,
+                              CreateTaskOptions::DiscardingResult,
+                              CreateTaskOptions::SynchronousOperation});
 }
 
 // Emit SIL for the named builtin: createTaskGroup.
@@ -2012,7 +2078,8 @@ SILGenFunction::emitCreateAsyncMainTask(SILLocation loc, SubstitutionMap subs,
           ->getCanonicalType();
 
   using Param = FunctionType::Param;
-  PreparedArguments args({Param(flagsType), Param(functionType)});
+  PreparedArguments args(
+      {Param::bodyAccess(flagsType), Param::bodyAccess(functionType)});
   args.add(loc, RValue(*this, loc, flagsType, flags));
   args.add(loc, RValue(*this, loc, functionType, mainFunctionRef));
   return emitCreateAsyncTask(*this, loc, subs, std::move(args), {});
@@ -2105,6 +2172,64 @@ static ManagedValue emitBuiltinWithUnsafeThrowingContinuation(
     ArrayRef<ManagedValue> args, SGFContext C) {
   return emitBuiltinWithUnsafeContinuation(SGF, loc, subs, args, C,
                                            /*throws=*/true);
+}
+
+// Emit SIL for the named builtin: awaitSplitThrowingContinuation.
+static ManagedValue emitBuiltinAwaitSplitThrowingContinuation(
+    SILGenFunction &SGF, SILLocation loc, SubstitutionMap subs,
+    ArrayRef<ManagedValue> args, SGFContext C) {
+  // Allocate space to receive the resume value when the continuation is
+  // resumed.
+  auto substResultType = subs.getReplacementTypes()[0]->getCanonicalType();
+  auto opaqueResumeType =
+      SGF.getLoweredType(AbstractionPattern::getOpaque(), substResultType);
+  auto resumeBuf = SGF.emitTemporaryAllocation(loc, opaqueResumeType);
+
+  // The continuation, not yet bound to this frame (a
+  // Builtin.RawUnsafeContinuation).
+  SILValue unboundContinuation = args[0].getValue();
+
+  // Bind the continuation to this frame's resume buffer.
+  // `getSplitContinuationAddr` takes the same single generic parameter as
+  // this builtin, so the substitutions carry over unchanged.
+  auto &ctx = SGF.getASTContext();
+  auto continuation = SGF.B.createBuiltin(
+      loc, BuiltinNames::GetSplitContinuationAddr,
+      SILType::getPrimitiveObjectType(ctx.TheRawUnsafeContinuationType), subs,
+      {unboundContinuation, resumeBuf});
+
+  SILBasicBlock *resumeBlock = SGF.createBasicBlock();
+  SILBasicBlock *errorBlock = SGF.createBasicBlock(FunctionSection::Postmatter);
+
+  SGF.B.createAwaitAsyncContinuation(loc, continuation, resumeBlock, errorBlock);
+
+  // Propagate an error if we have one.
+  {
+    SGF.B.emitBlock(errorBlock);
+
+    // Hop back to the expected executor after resuming with a failure (see
+    // emitBuiltinWithUnsafeContinuation for why this matters).
+    ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
+
+    Scope errorScope(SGF, loc);
+
+    auto errorTy = SGF.getASTContext().getErrorExistentialType();
+    auto errorVal = SGF.B.createTermResult(
+        SILType::getPrimitiveObjectType(errorTy), OwnershipKind::Owned);
+
+    SGF.emitThrow(loc, errorVal, true);
+  }
+
+  SGF.B.emitBlock(resumeBlock);
+
+  // Hop back to the expected executor after resuming.
+  ExecutorBreadcrumb(/*mustReturnToExecutor=*/true).emit(SGF, loc);
+
+  // Move the value out of the resume buffer, reabstracting it to the
+  // substituted type.
+  return SGF.emitLoad(loc, resumeBuf, AbstractionPattern::getOpaque(),
+                      substResultType, SGF.getTypeLowering(substResultType),
+                      C, IsTake);
 }
 
 static ManagedValue emitBuiltinHopToActor(SILGenFunction &SGF, SILLocation loc,
@@ -2354,11 +2479,36 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
     auto normalBB = SGF.createBasicBlock();
     auto errorBB = SGF.createBasicBlock();
 
-    SGF.B.createTryApply(loc, args[0].getValue(), {},
-                         {SGF.IndirectErrorResult, bufferPtr}, normalBB, errorBB);
+    // The closure's error is returned indirectly only if it is address-only and
+    // addresses are lowered. Otherwise (under opaque values, or for a loadable
+    // error type) it is returned directly, and the error block receives it as
+    // an argument.
+    auto fnConv = SGF.silConv.getFunctionConventions(fnType);
+    bool hasIndirectError = fnConv.hasIndirectSILErrorResults();
+
+    if (hasIndirectError) {
+      // Have the closure write its error straight into our own indirect error
+      // result.
+      assert(SGF.IndirectErrorResult &&
+             "Builtin.emplace with an indirect error must be emitted into a "
+             "function that throws the same error indirectly");
+      SGF.B.createTryApply(loc, args[0].getValue(), {},
+                           {SGF.IndirectErrorResult, bufferPtr}, normalBB,
+                           errorBB);
+    } else {
+      SGF.B.createTryApply(loc, args[0].getValue(), {}, {bufferPtr}, normalBB,
+                           errorBB);
+    }
 
     // Error branch
     {
+      SILValue directError;
+      if (!hasIndirectError) {
+        directError = errorBB->createPhiArgument(
+            fnConv.getSILErrorType(SGF.getTypeExpansionContext()),
+            OwnershipKind::Owned);
+      }
+
       SGF.B.emitBlock(errorBB);
 
       // When the closure throws an error, it needs to clean up the buffer. This
@@ -2368,9 +2518,16 @@ static ManagedValue emitBuiltinEmplace(SILGenFunction &SGF,
       // here.
       SGF.B.createEndLifetime(loc, buffer);
 
-      SGF.Cleanups.emitCleanupsForReturn(CleanupLocation(loc), IsForUnwind);
+      if (hasIndirectError) {
+        SGF.Cleanups.emitCleanupsForReturn(CleanupLocation(loc), IsForUnwind);
 
-      SGF.B.createThrowAddr(loc);
+        SGF.B.createThrowAddr(loc);
+      } else {
+        // Propagate the error to the current throw destination, like any other
+        // `try_apply` does.
+        FullExpr errorScope(SGF.Cleanups, CleanupLocation(loc));
+        SGF.emitThrow(loc, SGF.emitManagedRValueWithCleanup(directError));
+      }
     }
 
     SGF.B.emitBlock(normalBB);

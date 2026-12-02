@@ -896,10 +896,7 @@ void DeadObjectElimination::salvageDebugInfo(SILInstruction *toBeRemoved) {
   if (!varInfo)
     return;
 
-  // Note: The instruction should logically be in SI's scope.
-  // However, LLVM does not support variables and stores in different scopes,
-  // so we use the variable's scope.
-  SILBuilder Builder(SI, varInfo->Scope);
+  SILBuilderWithScope Builder(SI);
   Builder.createDebugValue(SI->getLoc(), SI->getSrc(), *varInfo);
 }
 
@@ -911,8 +908,6 @@ DeadObjectElimination::buildDIExpression(SILInstruction *current) {
     auto var = dvci->getVarInfo();
     if (!var)
       return {};
-    if (!var->Type)
-      var->Type = dvci->getElementType();
     // Strip op_deref: we are salvaging an element being stored.
     // Note: as this is an AllocStackInst, the DIExpr is always
     // a single op_deref.

@@ -23,6 +23,7 @@
 #include "../CompatibilityOverride/CompatibilityOverride.h"
 #include "Debug.h"
 #include "Error.h"
+#include "ExecutorTracking.h"
 #include "TaskGroupPrivate.h"
 #include "TaskLocal.h"
 #include "TaskPrivate.h"
@@ -39,6 +40,10 @@
 #include "swift/Runtime/HeapObject.h"
 #include "swift/Runtime/Heap.h"
 #include "swift/Threading/Mutex.h"
+
+#if SWIFT_CONCURRENCY_EMBEDDED
+#include "SwiftPlatform/Concurrency.h"
+#endif
 #include <atomic>
 #include <new>
 
@@ -521,9 +526,18 @@ void AsyncTask::flagAsAndEnqueueOnExecutor(SerialExecutorRef newExecutor) {
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
   assert(false && "Should not enqueue any tasks to execute in task-to-thread model");
 #else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
-  // swift_task_escalate will first increase the priority in the
-  // ActiveTaskStatus without taking the Task Status Lock, then early out
-  // if there is no dependency record, then take the lock to iterate the
+  swift_task_enqueue(flagAsEnqueuedOnExecutor(newExecutor), newExecutor);
+#endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
+}
+
+Job *AsyncTask::flagAsEnqueuedOnExecutor(SerialExecutorRef newExecutor) {
+#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+  assert(false && "Should not enqueue any tasks to execute in task-to-thread model");
+  return nullptr;
+#else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
+  // swift_task_escalate increases the priority in the ActiveTaskStatus
+  // without taking the Task Status Lock only while the task has no records.
+  // Otherwise it takes the lock, then increases the priority and iterates the
   // dependency records. So we need to take the lock, add or modify the
   // dependency record, and decide (under the lock) which Job to enqueue
   // and at what priority. The actual swift_task_enqueue is then done AFTER
@@ -622,7 +636,7 @@ void AsyncTask::flagAsAndEnqueueOnExecutor(SerialExecutorRef newExecutor) {
     });
   }
   assert(job && "Should have populated a Job to enqueue in one of the branches");
-  swift_task_enqueue(job, newExecutor);
+  return job;
 #endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 }
 
@@ -1310,6 +1324,25 @@ static void completeTaskAndRelease(SWIFT_ASYNC_CONTEXT AsyncContext *context,
   swift_release(task);
 }
 
+/// Similar to 'completeTaskAndRelease' however specifically for tasks with a
+/// synchronous operation.
+SWIFT_CC(swiftasync)
+static void completeSynchronousOperationTaskAndRelease(
+    SWIFT_ASYNC_CONTEXT AsyncContext *context) {
+  // Set that there's no longer a running task in the current thread
+  auto task = _swift_task_clearCurrent();
+  assert(task && "completing task, but there is no active task registered");
+  assert(task->hasSynchronousOperation() && !task->isFuture());
+
+  // The task has no result or error to store, and no future to complete
+  task->Private.complete(task);
+
+  SWIFT_TASK_DEBUG_LOG("synchronous operation task %p completed", task);
+
+  // Release the task, balancing the retain that a running task has on itself
+  swift_release(task);
+}
+
 /// The function that we put in the context of a simple task
 /// to handle the final return from a closure.
 SWIFT_CC(swiftasync)
@@ -1323,6 +1356,17 @@ static void completeTaskWithClosure(SWIFT_ASYNC_CONTEXT AsyncContext *context,
 
   // Clean up the rest of the task.
   return completeTaskAndRelease(context, error);
+}
+
+SWIFT_CC(swiftasync)
+static void completeSynchronousOperationTaskWithClosure(
+    SWIFT_ASYNC_CONTEXT AsyncContext *context) {
+  auto prefix = reinterpret_cast<SynchronousDiscardingContextPrefix *>(
+      reinterpret_cast<char *>(context) -
+      sizeof(SynchronousDiscardingContextPrefix));
+  swift_release((HeapObject *)prefix->closureContext);
+
+  return completeSynchronousOperationTaskAndRelease(context);
 }
 
 /// The function that we put in the context of an inline task to handle the
@@ -1359,6 +1403,18 @@ static void future_adapter(SWIFT_ASYNC_CONTEXT AsyncContext *_context) {
       asyncContextPrefix->closureContext);
 }
 
+/// The resume function of a synchronous operation task: call the operation,
+/// then complete the task. It never suspends.
+SWIFT_CC(swiftasync)
+static void
+synchronous_operation_adapter(SWIFT_ASYNC_CONTEXT AsyncContext *context) {
+  auto prefix = reinterpret_cast<SynchronousDiscardingContextPrefix *>(
+      reinterpret_cast<char *>(context) -
+      sizeof(SynchronousDiscardingContextPrefix));
+  prefix->function(prefix->closureContext);
+  return context->ResumeParent(context);
+}
+
 SWIFT_CC(swiftasync)
 static void task_wait_throwing_resume_adapter(SWIFT_ASYNC_CONTEXT AsyncContext *_context) {
 
@@ -1391,6 +1447,10 @@ const void
 const void
     *const swift::_swift_concurrency_debug_task_future_wait_resume_adapter =
         reinterpret_cast<void *>(task_future_wait_resume_adapter);
+[[gnu::used, gnu::retain]]
+const void
+    *const swift::_swift_concurrency_debug_synchronous_operation_adapter =
+        reinterpret_cast<void *>(synchronous_operation_adapter);
 
 const void *AsyncTask::getResumeFunctionForLogging(bool isStarting) {
   auto resumeTask = ResumeTask;
@@ -1417,6 +1477,11 @@ const void *AsyncTask::getResumeFunctionForLogging(bool isStarting) {
     result = reinterpret_cast<const void *>(context->ResumeParent);
   } else if (resumeTask == task_future_wait_resume_adapter) {
     result = reinterpret_cast<const void *>(ResumeContext->ResumeParent);
+  } else if (resumeTask == synchronous_operation_adapter) {
+    auto syncPrefix = reinterpret_cast<SynchronousDiscardingContextPrefix *>(
+        reinterpret_cast<char *>(ResumeContext) -
+        sizeof(SynchronousDiscardingContextPrefix));
+    result = reinterpret_cast<const void *>(syncPrefix->function);
   }
 
   return __ptrauth_swift_runtime_function_entry_strip(result);
@@ -1457,10 +1522,10 @@ static inline bool taskIsDetached(TaskCreateFlags createFlags, JobFlags jobFlags
 static std::pair<size_t, size_t> amountToAllocateForHeaderAndTask(
     const AsyncTask *parent, const TaskGroup *group,
     ResultTypeInfo futureResultType, size_t initialContextSize,
-    bool hasTaskName) {
+    TaskCreateFlags taskCreateFlags, JobFlags jobFlags) {
   // Figure out the size of the header.
   size_t headerSize = sizeof(AsyncTask);
-  if (hasTaskName) {
+  if (jobFlags.task_hasInitialTaskName()) {
     // The NameFragment must be the FIRST tail-allocated fragment so that
     // its slot lives at the constant offset `sizeof(AsyncTask)` (exported
     // as `_swift_concurrency_debug_asyncTaskNameOffset`).
@@ -1472,7 +1537,13 @@ static std::pair<size_t, size_t> amountToAllocateForHeaderAndTask(
   if (group) {
     headerSize += sizeof(AsyncTask::GroupChildFragment);
   }
-  if (!futureResultType.isNull()) {
+
+  if (taskCreateFlags.hasSynchronousOperation()) {
+    assert(futureResultType.isNull() &&
+           "a synchronous operation task must not have a result");
+    assert(initialContextSize == sizeof(AsyncContext));
+    headerSize += sizeof(SynchronousDiscardingContextPrefix);
+  } else if (!futureResultType.isNull()) {
     headerSize += FutureFragment::fragmentSize(headerSize, futureResultType);
     // Add the future async context prefix.
     headerSize += sizeof(FutureAsyncContextPrefix);
@@ -1594,8 +1665,28 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
     }
   }
 
+  // Validate 'synchronous operation' task
+  bool hasSyncOperation = taskCreateFlags.hasSynchronousOperation();
+  if (hasSyncOperation) {
+    // TODO: we could relax using synchronous operation tasks to more situations
+    //       and use this to optimize tasks where the operation closure is synchronous,
+    //       for some reason.
+    assert(taskCreateFlags.isDiscardingTask() &&
+           "Currently, only discarding synchronous operation tasks are supported");
+    // The task has no result. Like for any discarding task the compiler may
+    // still pass a result type (e.g. Embedded Swift's result type record),
+    // which is not used
+    futureResultType = ResultTypeInfo();
+    assert(!group && !asyncLet && !runInlineOption &&
+           !taskCreateFlags.isChildTask() &&
+           !taskCreateFlags.isImmediateTask() &&
+           "Currently, synchronous operation task must be unstructured");
+    jobFlags.task_setHasSynchronousOperation(true);
+  }
+
   #if SWIFT_CONCURRENCY_EMBEDDED
-  assert(!futureResultType.isNull());
+  assert((hasSyncOperation || !futureResultType.isNull()) &&
+         "embedded task without result type info");
   #endif
 
   if (!futureResultType.isNull()) {
@@ -1694,13 +1785,40 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
 
   size_t headerSize, amountToAllocate;
   std::tie(headerSize, amountToAllocate) = amountToAllocateForHeaderAndTask(
-      parent, group, futureResultType, initialContextSize,
-      /*hasTaskName=*/jobFlags.task_hasInitialTaskName());
+      parent, group, futureResultType, initialContextSize, taskCreateFlags,
+      jobFlags);
 
   unsigned initialSlabSize = 512;
 
   void *allocation = nullptr;
-  if (asyncLet) {
+  if (hasSyncOperation) {
+    // A synchronous operation rarely allocates from the task allocator, so the
+    // task's first slab is right-sized for what the runtime itself allocates
+    // before the task runs (the copied task-local values and the dependency
+    // record of enqueueing it), and tail-allocated with the task instead of
+    // being allocated separately on the task's first allocation. Anything that
+    // does not fit makes the allocator allocate a regular slab; we bet that
+    // this is uncommon.
+    size_t requiredCapacity = 0;
+    if (taskCreateFlags.enqueueJob()) {
+      requiredCapacity += TaskAllocator::slabCapacityForAllocation(
+          sizeof(TaskDependencyStatusRecord));
+    }
+    if (taskCreateFlags.copyTaskLocals()) {
+      if (auto *locals = TaskLocal::Storage::getCurrent(currentTask))
+        requiredCapacity += locals->copyToSlabCapacity();
+    }
+    if (requiredCapacity > 0) {
+      assert(requiredCapacity <=
+                 UINT32_MAX - TaskAllocator::slabHeaderSize() &&
+             "slab capacity is a 32-bit value");
+      initialSlabSize = TaskAllocator::slabHeaderSize() + requiredCapacity;
+    } else {
+      initialSlabSize = 0;
+    }
+    allocation = swift_slowAlloc(amountToAllocate + initialSlabSize,
+                                 alignof(AsyncTask) - 1);
+  } else if (asyncLet) {
     assert(parent);
 
     // If there isn't enough room in the fixed async let allocation to
@@ -1737,8 +1855,10 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
   } else {
     allocation = swift_slowAlloc(amountToAllocate, alignof(AsyncTask) - 1);
   }
-  SWIFT_TASK_DEBUG_LOG("allocate task %p, parent = %p, slab %u", allocation,
-                       parent, initialSlabSize);
+  SWIFT_TASK_DEBUG_LOG("allocate task %p, parent = %p, slab %u%s", allocation,
+                       parent,
+                       initialSlabSize,
+                       hasSyncOperation ? " [synchronous operation]" : "");
 
   AsyncContext *initialContext =
     reinterpret_cast<AsyncContext*>(
@@ -1752,7 +1872,20 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
   //  the async context to get at the parameters.
   //  See e.g. FutureAsyncContextPrefix.
 
-  if (futureResultType.isNull() || taskCreateFlags.isDiscardingTask()) {
+  if (hasSyncOperation) {
+    // 'function' is synchronous
+    auto syncPrefix = reinterpret_cast<SynchronousDiscardingContextPrefix *>(
+        reinterpret_cast<char *>(allocation) + headerSize -
+        sizeof(SynchronousDiscardingContextPrefix));
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
+    syncPrefix->function =
+        reinterpret_cast<SynchronousDiscardingContextPrefix::FunctionType *>(
+            function);
+#pragma clang diagnostic pop
+    syncPrefix->closureContext = closureContext;
+    function = synchronous_operation_adapter;
+  } else if (futureResultType.isNull() || taskCreateFlags.isDiscardingTask()) {
     auto asyncContextPrefix = reinterpret_cast<AsyncContextPrefix *>(
         reinterpret_cast<char *>(allocation) + headerSize -
         sizeof(AsyncContextPrefix));
@@ -1848,10 +1981,21 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
   // Initialize the resumption funclet pointer (async return address) to
   // the final funclet for completing the task.
 
-  // Inline tasks are unmanaged, non-throwing, and use a non-escaping
-  // task function.  The final funclet doesn't expect to get passed an error,
-  // and it doesn't clean up either the function or the task directly.
-  if (runInlineOption) {
+  if (hasSyncOperation) {
+    // A synchronous operation task completes from
+    // 'synchronous_operation_adapter' after calling the operation,
+    // which never throws
+    if (closureContext && !taskCreateFlags.isTaskFunctionConsumed()) {
+      initialContext->ResumeParent =
+          &completeSynchronousOperationTaskWithClosure;
+    } else {
+      initialContext->ResumeParent =
+          &completeSynchronousOperationTaskAndRelease;
+    }
+  } else if (runInlineOption) {
+    // Inline tasks are unmanaged, non-throwing, and use a non-escaping
+    // task function.  The final funclet doesn't expect to get passed an error,
+    // and it doesn't clean up either the function or the task directly.
     initialContext->ResumeParent = &completeInlineTask;
 
   // `async let` tasks are unmanaged and use a non-escaping task function.
@@ -1876,9 +2020,11 @@ swift_task_create_commonImpl(size_t rawTaskCreateFlags,
 
   // Initialize the task-local allocator and our other private runtime
   // state for the task.
-  if ((asyncLet || (runInlineOption && runInlineOption->getAllocation())) &&
+  if ((asyncLet || (runInlineOption && runInlineOption->getAllocation()) ||
+       hasSyncOperation) &&
       initialSlabSize > 0) {
-    assert(parent || (runInlineOption && runInlineOption->getAllocation()));
+    assert(parent || (runInlineOption && runInlineOption->getAllocation()) ||
+           hasSyncOperation);
     void *initialSlab = (char*)allocation + amountToAllocate;
     task->Private.initializeWithSlab(basePriority, initialSlab,
                                      initialSlabSize);
@@ -1995,6 +2141,24 @@ getAsyncClosureEntryPointAndContextSize(void *function) {
           fnPtr->ExpectedContextSize};
 }
 
+/// Extract the entry point address and initial context size from a
+/// synchronous closure value. There is no async function pointer record: the
+/// closure value is the synchronous function itself, signed like any Swift
+/// function of its type, and its task only needs a bare initial context.
+template<uint16_t AuthDiscriminator>
+SWIFT_ALWAYS_INLINE // so this doesn't hang out as a ptrauth gadget
+std::pair<SynchronousDiscardingContextPrefix::FunctionType *, size_t>
+getSynchronousClosureEntryPointAndContextSize(void *function) {
+  auto fnPtr =
+      reinterpret_cast<SynchronousDiscardingContextPrefix::FunctionType *>(
+          function);
+#if SWIFT_PTRAUTH
+  fnPtr = ptrauth_auth_function(fnPtr, ptrauth_key_function_pointer,
+                                AuthDiscriminator);
+#endif
+  return {fnPtr, sizeof(AsyncContext)};
+}
+
 #if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
 SWIFT_CC(swift)
 void swift::swift_task_run_inline(OpaqueValue *result, void *closureAFP,
@@ -2026,7 +2190,9 @@ void swift::swift_task_run_inline(OpaqueValue *result, void *closureAFP,
   size_t minimumAllocationSize =
       amountToAllocateForHeaderAndTask(/*parent=*/nullptr, /*group=*/nullptr,
                                        futureResultType, closureContextSize,
-                                       /*hasTaskName=*/false)
+                                       TaskCreateFlags(),
+                                       JobFlags(JobKind::Task,
+                                                JobPriority::Unspecified))
           .second;
   void *allocation = nullptr;
   size_t allocationBytes = 0;
@@ -2067,6 +2233,26 @@ AsyncTaskAndContext swift::swift_task_create(
     const Metadata *futureResultType,
     void *closureEntry, HeapObject *closureContext) {
   TaskCreateFlags taskCreateFlags(rawTaskCreateFlags);
+
+  if (taskCreateFlags.hasSynchronousOperation()) {
+    SynchronousDiscardingContextPrefix::FunctionType *taskEntry;
+    size_t initialContextSize;
+
+    std::tie(taskEntry, initialContextSize) =
+      getSynchronousClosureEntryPointAndContextSize<
+        SpecialPointerAuthDiscriminators::SynchronousTaskOperation>(
+          closureEntry);
+
+    // The task has no result, so the result type which the compiler passes
+    // for a discarding task is not used
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wcast-function-type-mismatch"
+    return swift_task_create_common(
+        rawTaskCreateFlags, options, /*futureResultType=*/nullptr,
+        reinterpret_cast<TaskContinuationFunction *>(taskEntry), closureContext,
+        initialContextSize);
+#pragma clang diagnostic pop
+  }
 
   if (taskCreateFlags.isDiscardingTask()) {
     ThinNullaryAsyncSignature::FunctionType *taskEntry;
@@ -2294,6 +2480,22 @@ static void willResume(AsyncTask *task) {
 
 } // namespace continuationChecking
 
+SerialExecutorRef swift::getCurrentContinuationResumeExecutor() {
+  auto *tracking = ExecutorTrackingInfo::current();
+  if (!tracking)
+    return SerialExecutorRef::generic();
+
+  // Every executor with the generic identity resumes on the plain generic
+  // executor. That drops the marker Task.immediate puts on the generic
+  // executor during its synchronous start: it only stops the frame that
+  // started the task from giving up its thread, and must not carry over to a
+  // task resumed later, possibly on another thread.
+  auto active = tracking->getActiveExecutor();
+  if (active.isGeneric())
+    return SerialExecutorRef::generic();
+  return active;
+}
+
 SWIFT_CC(swift)
 static AsyncTask *swift_continuation_initImpl(ContinuationAsyncContext *context,
                                               AsyncContinuationFlags flags) {
@@ -2303,10 +2505,16 @@ static AsyncTask *swift_continuation_initImpl(ContinuationAsyncContext *context,
     context->Flags.setIsExecutorSwitchForced(true);
   context->ErrorResult = nullptr;
 
-  // Set the generic executor as the target executor unless there's
-  // an executor override.
+  // Resume on the executor the task is suspending on, unless there's an
+  // executor override. Code after the await hops back to its own isolation
+  // anyway, which is then already done; and a resumer offering its thread can
+  // only be taken up on it if this is the executor the task really runs on.
+  //
+  // The executor is recorded here rather than at the await because nothing
+  // between the two can change it: they are separated only by the synchronous
+  // body that receives the continuation.
   if (!flags.hasExecutorOverride())
-    context->ResumeToExecutor = SerialExecutorRef::generic();
+    context->ResumeToExecutor = getCurrentContinuationResumeExecutor();
 
   // We can initialize this with a relaxed store because resumption
   // must happen-after this call.
@@ -2359,6 +2567,11 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
 
   // If the status is already Resumed, we can resume immediately.
   if (oldStatus == ContinuationStatus::Resumed) {
+    // Tell TSan about the acquire from the load above. The non-Resumed path
+    // does this after the compare_exchange below, where the task is already
+    // loaded. Here we'd have to fetch it, so skip that when TSan is off.
+    if (swift::tsan::enabled())
+      _swift_tsan_acquire(static_cast<Job *>(swift_task_getCurrent()));
     if (context->isExecutorSwitchForced())
       return swift_task_switch(context, context->ResumeParent,
                                context->ResumeToExecutor);
@@ -2439,14 +2652,19 @@ static void swift_continuation_awaitImpl(ContinuationAsyncContext *context) {
   task->resumeRunningAfterFailedSuspend();
 #endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 
+  // Notify TSan of the acquire barrier from the compare_exchange failure path
+  // above, since we'll be reading the relevant data after this.
+  _swift_tsan_acquire(static_cast<Job *>(task));
+
   if (context->isExecutorSwitchForced())
     return swift_task_switch(context, context->ResumeParent,
                              context->ResumeToExecutor);
   return context->ResumeParent(context);
 }
 
-static void resumeTaskAfterContinuation(AsyncTask *task,
-                                        ContinuationAsyncContext *context) {
+static void resumeTaskAfterContinuation(
+    AsyncTask *task, ContinuationAsyncContext *context,
+    const ContinuationResumingExecutors *resumingExecutors) {
   auto &sync = context->AwaitSynchronization;
 
   auto status = sync.load(std::memory_order_acquire);
@@ -2490,35 +2708,129 @@ static void resumeTaskAfterContinuation(AsyncTask *task,
   // TODO: maybe in some mode we should set the status to Resumed here
   // to make a stronger best-effort attempt to catch racing attempts to
   // resume the continuation?
-  task->flagAsAndEnqueueOnExecutor(context->ResumeToExecutor);
+  makeResumedTaskRunnable(task, context->ResumeToExecutor, resumingExecutors);
 #endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
 }
 
+void swift::makeResumedTaskRunnable(
+    AsyncTask *task, SerialExecutorRef targetExecutor,
+    const ContinuationResumingExecutors *resumingExecutors) {
+#if SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL
+  assert(false && "Should not enqueue any tasks to execute in task-to-thread model");
+#else /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
+  // A resumer that passed which executors it is running on is offering its
+  // thread to run the resumed task. The offer is taken only if that thread
+  // belongs to the executors the task resumes on; otherwise, and when no offer
+  // was made at all, the task is enqueued as usual.
+  //
+  // mustSwitchToRun treats an undefined task executor as the default executor
+  // on both sides, so a task that resumes with no isolation and no task
+  // executor preference only takes an offer of the default executor itself.
+  if (resumingExecutors &&
+      !mustSwitchToRun(resumingExecutors->SerialExecutor, targetExecutor,
+                       resumingExecutors->TaskExecutor,
+                       task->getPreferredTaskExecutor())) {
+    // Make the task runnable exactly as an enqueue on targetExecutor would, but
+    // run the resulting job here, as targetExecutor would after dequeuing it.
+    // Going through the enqueue bookkeeping matters: if priority escalation
+    // left the task linked into some executor's queue, the job is a stealer
+    // rather than the task itself, and whichever of them runs first is the one
+    // that starts the task.
+    Job *job = task->flagAsEnqueuedOnExecutor(targetExecutor);
+    _swift_tsan_acquire(static_cast<Job *>(task));
+
+    // Set the thread up as the resumer said it is running. On an actor's
+    // executor, swift_job_run would record no task executor, and the task's
+    // next hop onto the actor would then see one other than its preference
+    // and enqueue it again. On the generic executor, swift_job_run already
+    // takes the task executor from the task's preference, which the offer
+    // matched, and unlike the serial-and-task variant leaves a task without a
+    // preference able to take over an idle default actor.
+    if (!targetExecutor.isGeneric() &&
+        resumingExecutors->TaskExecutor.isDefined())
+      return swift_job_run_on_serial_and_task_executor(
+          job, targetExecutor, resumingExecutors->TaskExecutor);
+    return swift_job_run(job, targetExecutor);
+  }
+
+  task->flagAsAndEnqueueOnExecutor(targetExecutor);
+#endif /* SWIFT_CONCURRENCY_TASK_TO_THREAD_MODEL */
+}
+
+namespace {
+
+/// A continuation being resumed: either a task suspended (or about to suspend)
+/// on a normal continuation, or a split continuation.
+struct ResumingContinuation {
+  /// The task of an ordinary continuation, or null for a split continuation.
+  AsyncTask *Task;
+
+  /// The context the result is stored into.
+  ContinuationAsyncContext *Context;
+
+  explicit ResumingContinuation(void *continuation) {
+    if (auto *splitContext = getSplitContinuationContext(continuation)) {
+      Task = nullptr;
+      Context = splitContext;
+      return;
+    }
+
+    Task = static_cast<AsyncTask *>(continuation);
+    continuationChecking::willResume(Task);
+    Context = static_cast<ContinuationAsyncContext *>(Task->ResumeContext);
+  }
+
+  /// Store `error` as the result if it is non-null, and resume. A normal result
+  /// must already have been stored.
+  void resume(/* +1 */ SwiftError *error,
+              const ContinuationResumingExecutors *resumingExecutors) {
+    concurrency::trace::task_continuation_resume(Context, error != nullptr);
+    if (error)
+      Context->ErrorResult = error;
+
+    if (Task)
+      resumeTaskAfterContinuation(Task, Context, resumingExecutors);
+    else
+      resumeSplitContinuation(Context, resumingExecutors);
+  }
+};
+
+} // end anonymous namespace
+
 SWIFT_CC(swift)
 static void swift_continuation_resumeImpl(AsyncTask *task) {
-  continuationChecking::willResume(task);
-  auto context = static_cast<ContinuationAsyncContext*>(task->ResumeContext);
-  concurrency::trace::task_continuation_resume(context, false);
-  resumeTaskAfterContinuation(task, context);
+  ResumingContinuation(task).resume(/*error=*/nullptr,
+                                    /*resumingExecutors=*/nullptr);
 }
 
 SWIFT_CC(swift)
 static void swift_continuation_throwingResumeImpl(AsyncTask *task) {
-  continuationChecking::willResume(task);
-  auto context = static_cast<ContinuationAsyncContext*>(task->ResumeContext);
-  concurrency::trace::task_continuation_resume(context, false);
-  resumeTaskAfterContinuation(task, context);
+  ResumingContinuation(task).resume(/*error=*/nullptr,
+                                    /*resumingExecutors=*/nullptr);
 }
-
 
 SWIFT_CC(swift)
 static void swift_continuation_throwingResumeWithErrorImpl(AsyncTask *task,
                                                 /* +1 */ SwiftError *error) {
-  continuationChecking::willResume(task);
-  auto context = static_cast<ContinuationAsyncContext*>(task->ResumeContext);
-  concurrency::trace::task_continuation_resume(context, true);
-  context->ErrorResult = error;
-  resumeTaskAfterContinuation(task, context);
+  ResumingContinuation(task).resume(error, /*resumingExecutors=*/nullptr);
+}
+
+SWIFT_CC(swift)
+void swift::swift_continuation_resumeOnExecutors(
+    AsyncTask *continuation, /* +1 */ OpaqueValue *result,
+    /* +1 */ SwiftError *error, SerialExecutorRef serialExecutor,
+    TaskExecutorRef taskExecutor, const Metadata *resultType) {
+  ResumingContinuation resuming(continuation);
+
+  // The result is passed at +1 either way: move it into the continuation, or
+  // destroy it when resuming by throwing.
+  if (error)
+    resultType->vw_destroy(result);
+  else
+    resultType->vw_initializeWithTake(resuming.Context->NormalResult, result);
+
+  ContinuationResumingExecutors resumingExecutors{serialExecutor, taskExecutor};
+  resuming.resume(error, &resumingExecutors);
 }
 
 bool swift::swift_task_isCancelled(AsyncTask *task) {
@@ -2640,8 +2952,17 @@ swift_task_addPriorityEscalationHandlerImpl(
   auto *record = ::new (allocation)
       EscalationNotificationStatusRecord(unsigned_handler, context);
 
+  auto *task = swift_task_getCurrent();
   addStatusRecordToSelf(record, [&](ActiveTaskStatus oldStatus, ActiveTaskStatus& newStatus) {
     return true;
+  });
+
+  // Call the handler once with the task's current priority, so that an
+  // escalation that happened before it was installed is not missed.
+  auto status = task->_private()._status().load(std::memory_order_relaxed);
+  withStatusRecordLock(task, status, [&](ActiveTaskStatus lockedStatus) {
+    auto priority = lockedStatus.getStoredPriority();
+    record->run(priority, priority);
   });
 
   return record;
@@ -2698,8 +3019,15 @@ void swift::swift_continuation_logFailedCheck(const char *message) {
 // This has moved; the implementation is now in the executor; the declaration
 // needs to be here because unlike other things implemented by the executor,
 // this function is a compatibility override hook.
+#if SWIFT_CONCURRENCY_EMBEDDED
+SWIFT_RUNTIME_ATTRIBUTE_NORETURN SWIFT_CC(swift)
+static void swift_task_asyncMainDrainQueueImpl() {
+  _swift_concurrency_asyncMain();
+}
+#else
 extern "C" SWIFT_RUNTIME_ATTRIBUTE_NORETURN SWIFT_CC(swift)
 void swift_task_asyncMainDrainQueueImpl();
+#endif
 
 SWIFT_CC(swift)
 void (*__ptrauth_swift_concurrency_hook
@@ -2767,7 +3095,8 @@ __attribute__((constructor)) static void setupStandardConcurrencyDescriptors() {
   };
   _swift_registerConcurrencyRuntime(
       &descriptors,
-      &_swift_task_isCurrentGlobalActor);
+      &_swift_task_isCurrentGlobalActor,
+      &swift_distributed_actor_is_remote);
 }
 SWIFT_ALLOWED_RUNTIME_GLOBAL_CTOR_END
 

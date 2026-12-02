@@ -565,7 +565,7 @@ public:
   /// `partial_apply` that the closure's context owns.
   bool hasContextOwnedAddressArgument(const Operand &oper) const {
     auto *pai = dyn_cast<PartialApplyInst>(Inst);
-    if (!pai || !pai->isOnStack() || !pai->hasCalledAtMostOnceSemantics())
+    if (!pai || !pai->isOnStack() || !pai->isNoncopyable())
       return false;
     SILType type = oper.get()->getType();
     return type.isAddress() && type.isMoveOnly() &&
@@ -1048,6 +1048,7 @@ public:
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(**this)->getIsolationCrossing();
     }
+    llvm_unreachable("covered switch");
   }
 
   SubstitutionMap getSubstitutionMap() const {
@@ -1059,6 +1060,7 @@ public:
     case FullApplySiteKind::BeginApplyInst:
       return cast<BeginApplyInst>(**this)->getSubstitutionMap();
     }
+    llvm_unreachable("covered switch");
   }
 
   /// Return the applied argument index for the given operand ignoring indirect

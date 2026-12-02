@@ -21,6 +21,7 @@
 #include "MiscDiagnostics.h"
 #include "TypeCheckAccess.h"
 #include "TypeCheckAvailability.h"
+#include "swift/Basic/Platform.h"
 #include "TypeCheckCOM.h"
 #include "TypeCheckConcurrency.h"
 #include "TypeCheckDecl.h"
@@ -1852,6 +1853,107 @@ static void collectProtocolsFromInheritedEntry(
 /// it's not supported to declare these conformances because any other framework
 /// (including the source framework) can declare this conformance, which would
 /// result in duplicate symbols at runtime.
+/// Find a type within the type of a stored property or enum payload whose
+/// layout is resilient, so that the layout of the containing type isn't fixed.
+static Type findResilientLayoutType(Type type) {
+  auto canType = type->getCanonicalType();
+
+  if (auto tuple = dyn_cast<TupleType>(canType)) {
+    for (auto elt : tuple->getElements())
+      if (auto found = findResilientLayoutType(elt.getType()))
+        return found;
+    return Type();
+  }
+
+  // References to classes have a fixed layout.
+  auto *nominal = canType->getAnyNominal();
+  if (!nominal || isa<ClassDecl>(nominal) || isa<ProtocolDecl>(nominal))
+    return Type();
+
+  if (nominal->isResilient())
+    return type;
+
+  if (auto nominalType = dyn_cast<NominalType>(canType)) {
+    for (auto arg : nominalType->getGenericArgs())
+      if (auto found = findResilientLayoutType(arg))
+        return found;
+  }
+  if (auto parent = canType->getNominalParent())
+    return findResilientLayoutType(parent);
+
+  return Type();
+}
+
+/// Whether \p decl, nested in the back-deployed type \p outer, is back-deployed
+/// along with it, on the primary target or on the target variant.
+static bool isBackDeployedAlongWith(const Decl *decl,
+                                    const NominalTypeDecl *outer) {
+  auto &ctx = decl->getASTContext();
+  for (bool forTargetVariant : {false, true}) {
+    if (forTargetVariant && !ctx.LangOpts.TargetVariant)
+      continue;
+    if (auto attrAndRange = outer->getBackDeployedAttrAndRange(forTargetVariant))
+      if (!decl->isOnlyAvailableWithinBackDeployedRange(attrAndRange->second,
+                                                        forTargetVariant))
+        return true;
+  }
+  return false;
+}
+
+/// Check the requirements on a back-deployed type, whose metadata is emitted
+/// into clients and so can't require runtime initialization, and on the
+/// types nested in it.
+static void checkBackDeployedType(NominalTypeDecl *NTD) {
+  auto &ctx = NTD->getASTContext();
+
+  // A public struct or enum nested in a back-deployed type is back-deployed
+  // along with it, unless it is only available where the outer type's
+  // defining module provides it. Other kinds of types can't be.
+  if (!NTD->getAttrs().getBackDeployed(ctx, /*forTargetVariant*/ false)) {
+    auto *outer = NTD->getDeclContext()->getSelfNominalTypeDecl();
+    if (outer && (isa<StructDecl>(outer) || isa<EnumDecl>(outer)) &&
+        outer->getModuleContext() == NTD->getModuleContext() &&
+        outer->isBackDeployed() && isBackDeployedAlongWith(NTD, outer) &&
+        NTD->getFormalAccessScope(/*useDC*/ nullptr,
+                                  /*treatUsableFromInlineAsPublic*/ true)
+            .isPublic()) {
+      if (!isa<StructDecl>(NTD) && !isa<EnumDecl>(NTD)) {
+        NTD->diagnose(diag::back_deployed_type_nested_type_kind, NTD, outer);
+        return;
+      }
+
+      if (!NTD->getAttrs().hasAttribute<FrozenAttr>()) {
+        NTD->diagnose(diag::back_deployed_type_nested_requires_frozen, NTD,
+                      outer);
+        return;
+      }
+    }
+  }
+
+  if (!(isa<StructDecl>(NTD) || isa<EnumDecl>(NTD)) ||
+      !NTD->isBackDeployed() || !NTD->getAttrs().hasAttribute<FrozenAttr>())
+    return;
+
+  if (auto *SD = dyn_cast<StructDecl>(NTD)) {
+    for (auto *var : SD->getStoredProperties()) {
+      if (auto found = findResilientLayoutType(var->getInterfaceType()))
+        var->diagnose(diag::back_deployed_type_resilient_layout, var, SD,
+                      found);
+    }
+  } else {
+    auto *ED = cast<EnumDecl>(NTD);
+    if (ED->isIndirect())
+      return;
+    for (auto *elt : ED->getAllElements()) {
+      if (elt->isIndirect() || !elt->hasAssociatedValues())
+        continue;
+      if (auto found = findResilientLayoutType(elt->getPayloadInterfaceType()))
+        elt->diagnose(diag::back_deployed_type_resilient_layout, elt, ED,
+                      found);
+    }
+  }
+}
+
 static void diagnoseRetroactiveConformances(
     ExtensionDecl *ext, DiagnosticEngine &diags) {
   ModuleDecl *module = ext->getParentModule();
@@ -2318,6 +2420,7 @@ public:
     DeclVisitor<DeclChecker>::visit(decl);
 
     TypeChecker::checkExistentialTypes(decl);
+    diagnoseUnusableForeignTypesInDecl(decl);
 
     if (auto VD = dyn_cast<ValueDecl>(decl)) {
       TypeChecker::checkForForbiddenPrefix(Ctx, VD->getBaseName());
@@ -2376,13 +2479,8 @@ public:
             ExpandExtensionMacros{nominal},
             { });
 
-        // If strict memory safety checking is enabled, check the storage
-        // of the nominal type.
-        if (Ctx.LangOpts.hasFeature(
-                Feature::StrictMemorySafety, /*allowMigration=*/true) &&
-            !isa<ProtocolDecl>(nominal)) {
+        if (!isa<ProtocolDecl>(nominal))
           checkUnsafeStorage(nominal);
-        }
       }
     }
   }
@@ -2464,7 +2562,6 @@ public:
     // concurrency checking enabled.
     if (ID->preconcurrency() &&
         Ctx.LangOpts.StrictConcurrencyLevel == StrictConcurrency::Complete &&
-        Ctx.LangOpts.hasFeature(Feature::StrictMemorySafety) &&
         ID->getExplicitSafety() != ExplicitSafety::Unsafe) {
       diagnoseUnsafeUse(UnsafeUse::forPreconcurrencyImport(ID));
     }
@@ -2676,13 +2773,24 @@ public:
         // occur once per instantiation, which we don't yet handle.
         if (DC->getExtendedProtocolDecl()) {
           unimplementedStatic(ProtocolExtensions);
-        } else if (DC->isGenericContext()
-               && !DC->getGenericSignatureOfContext()->areAllParamsConcrete()) {
+        } else if (DC->isEffectivelyGenericContext()) {
           unimplementedStatic(GenericTypes);
         } else if (DC->getSelfClassDecl()) {
           auto StaticSpelling = PBD->getStaticSpelling();
           if (StaticSpelling != StaticSpellingKind::KeywordStatic)
             unimplementedStatic(Classes);
+        }
+
+        // A back-deployed type is emitted into clients, each of which would
+        // have its own storage, unless the property is only available where
+        // the type's defining module provides it.
+        if (auto *nominal = DC->getSelfNominalTypeDecl()) {
+          if ((isa<StructDecl>(nominal) || isa<EnumDecl>(nominal)) &&
+              nominal->getModuleContext() == VD->getModuleContext() &&
+              nominal->isBackDeployed() &&
+              isBackDeployedAlongWith(VD, nominal))
+            VD->diagnose(diag::back_deployed_type_static_stored_property,
+                         nominal, VD);
         }
       }
     }
@@ -3211,6 +3319,8 @@ public:
   void checkUnsupportedNestedType(NominalTypeDecl *NTD) {
     auto *DC = NTD->getDeclContext();
 
+    checkBackDeployedType(NTD);
+
     // We don't allow nested types inside inlinable contexts.
     auto kind = DC->getFragileFunctionKind();
     if (kind.kind != FragileFunctionKind::None &&
@@ -3295,6 +3405,10 @@ public:
     (void) ED->hasCircularRawValue();
 
     TypeChecker::checkDeclAttributes(ED);
+
+    // Expand member macros so the members they add are checked below.
+    (void)evaluateOrDefault(Ctx.evaluator,
+                            ExpandSynthesizedMemberMacroRequest{ED}, {});
 
     for (Decl *member : ED->getMembers())
       visit(member);
@@ -3569,6 +3683,8 @@ public:
       visit(Member);
     }
 
+    TypeChecker::checkTailAllocatedCounts(CD);
+
     // If this class requires all of its stored properties to have
     // in-class initializers, diagnose this now.
     if (CD->requiresStoredPropertyInits())
@@ -3687,6 +3803,15 @@ public:
           CD->diagnose(diag::foreign_reference_subclass_must_be_final, CD)
               .fixItInsert(CD->getAttributeInsertionLoc(/*forModifier=*/true),
                            "final ");
+        }
+
+        // The layout of a Swift subclass of a C++ foreign reference type is
+        // fixed at compile time, and it has no Swift class metadata that could
+        // describe its generic arguments (yet), so it cannot be generic.
+        if (!isInvalidSuperclass && CD->getForeignReferenceSuperclassOrSelf() &&
+            CD->isGenericContext()) {
+          CD->diagnose(diag::foreign_reference_subclass_cannot_be_generic, CD,
+                       /*inGenericContext=*/!CD->getGenericParams());
         }
       }
     }
@@ -3816,6 +3941,8 @@ public:
       TypeChecker::checkYieldList(FD->getYields(), FD);
     }
 
+    checkScopedSignature(FD);
+
     checkDeclCommon(FD);
 
     TypeChecker::checkDeclAttributes(FD);
@@ -3915,7 +4042,9 @@ public:
     }
 
     // If the function is exported to a foreign language, its signature must be
-    // representable in that language.
+    // representable in that language. This covers @c and @_cdecl (C) and
+    // @cxx (C++), as well as @objc on a top-level function (SE-0495), which
+    // is a C export accepting Objective-C types.
     DeclAttribute *foreignLangAttr =
         FD->getAttrs().getAttribute<swift::CDeclAttr>();
     if (!foreignLangAttr)
@@ -3924,6 +4053,13 @@ public:
       evaluateOrDefault(Ctx.evaluator,
                         TypeCheckForeignFunctionRequest{FD, foreignLangAttr},
                         {});
+    } else if (FD->getDeclContext()->isModuleScopeContext() &&
+               !isa<AccessorDecl>(FD)) {
+      if (auto objcAttr = FD->getAttrs().getAttribute<ObjCAttr>()) {
+        evaluateOrDefault(Ctx.evaluator,
+                          TypeCheckForeignFunctionRequest{FD, objcAttr},
+                          {});
+      }
     }
 
     TypeChecker::checkObjCImplementation(FD);
@@ -4201,6 +4337,10 @@ public:
 
     TypeChecker::checkDeclAttributes(ED);
 
+    // Expand member macros so the members they add are checked below.
+    (void)evaluateOrDefault(Ctx.evaluator,
+                            ExpandSynthesizedMemberMacroRequest{ED}, {});
+
     // If this is an @_objcImplementation of a class, set up some aspects of the
     // class.
     if (auto CD = dyn_cast_or_null<ClassDecl>(ED->getImplementedObjCDecl())) {
@@ -4255,6 +4395,7 @@ public:
 
     TypeChecker::checkDeclAttributes(CD);
     TypeChecker::checkParameterList(CD->getParameters(), CD);
+    checkScopedSignature(CD);
 
     checkEmbeddedRestrictionsInSignature(CD);
 
@@ -4427,6 +4568,17 @@ public:
           && isa<EnumDecl>(nom)
           && !nom->canBeCopyable()) {
         DD->diagnose(diag::destructor_decl_on_noncopyable_enum);
+      }
+
+      // A Swift subclass of a C++ foreign reference type is destroyed by the
+      // C++ destructor of the implicitly instantiated shim type, which destroys
+      // the Swift fields of the subclass but does not run a Swift deinit.
+      if (auto classDecl = dyn_cast_or_null<ClassDecl>(nom)) {
+        if (classDecl->getForeignReferenceSuperclassOrSelf() &&
+            !DD->isImplicit() && !classDecl->hasClangNode()) {
+          DD->diagnose(diag::foreign_reference_subclass_cannot_have_deinit,
+                       classDecl);
+        }
       }
     }
 

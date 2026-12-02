@@ -377,7 +377,8 @@ namespace {
         if (arg.isCompileTimeLiteral()) {
           flags = flags.withCompileTimeLiteral(true);
         }
-        result.emplace_back(ty, arg.getLabel(), flags);
+        result.push_back(
+            AnyFunctionType::Param::bodyAccess(ty, arg.getLabel(), flags));
       }
     }
 
@@ -389,11 +390,12 @@ namespace {
       case TypeKind::Tuple: {
         auto tupleTy = cast<TupleType>(ty.getPointer());
         for (auto &elt : tupleTy->getElements())
-          result.emplace_back(elt.getType(), elt.getName());
+          result.push_back(
+              AnyFunctionType::Param::bodyAccess(elt.getType(), elt.getName()));
         return;
       }
       default:
-        result.emplace_back(ty, Identifier());
+        result.push_back(AnyFunctionType::Param::bodyAccess(ty, Identifier()));
       }
     }
 
@@ -1667,7 +1669,8 @@ namespace {
         if (numElements > 1) {
           bool isIniting =
               CS.getContextualTypePurpose(expr) == CTP_Initialization;
-          DE.diagnose(expr->getStartLoc(), diag::should_use_dictionary_literal,
+          DE.diagnose(expr->getStartLoc(),
+                      diag::should_use_dictionary_literal_not_array_literal,
                       contextualType->lookThroughAllOptionalTypes(), isIniting);
 
           auto diagnostic =
@@ -2431,14 +2434,9 @@ namespace {
         auto enumPattern = cast<EnumElementPattern>(pattern);
 
         // Create a type variable to represent the pattern.
-        //
-        // This type is contextually dependent in cases like `.a` where
-        // `patternType` represents an implicit base type of `.a` and so
-        // should be allowed to bind to a hole just like regular leading-dot
-        // syntax.
-        Type patternType =
+        auto *patternType =
             CS.createTypeVariable(CS.getConstraintLocator(locator),
-                                  TVO_CanBindToNoEscape | TVO_CanBindToHole);
+                                  TVO_CanBindToNoEscape);
 
         // Form the member constraint for a reference to a member of this
         // type.
@@ -2508,6 +2506,12 @@ namespace {
 
           baseType = parentType;
         } else {
+          // This type is contextually dependent in cases like `.a` where
+          // `patternType` represents an implicit base type of `.a` and so
+          // should be allowed to bind to a hole just like regular leading-dot
+          // syntax.
+          CS.recordPotentialHole(patternType);
+
           // Use the pattern type for member lookup.
           CS.addUnresolvedValueMemberConstraint(
               MetatypeType::get(patternType), enumPattern->getName(),
@@ -3949,9 +3953,7 @@ static bool generateForEachStmtConstraints(ConstraintSystem &cs,
       expansion, ConstraintLocator::SequenceElementType);
 
   {
-    SyntacticElementTarget target(expansion, dc, CTP_Unused,
-                                  /*contextualType=*/Type(),
-                                  /*isDiscarded=*/false);
+    SyntacticElementTarget target(expansion, dc, CTP_Unused, Type());
 
     if (cs.generateConstraints(target))
       return true;
@@ -3989,9 +3991,7 @@ static bool generateForEachStmtConstraints(ConstraintSystem &cs,
                                  CTP_ForEachSequence);
   cs.setContextualInfo(sequenceExpr, contextInfo);
 
-  auto seqExprTarget =
-      SyntacticElementTarget(sequenceExpr, dc, contextInfo, false);
-
+  auto seqExprTarget = SyntacticElementTarget(sequenceExpr, dc, contextInfo);
   if (cs.generateConstraints(seqExprTarget))
     return true;
 
@@ -4262,6 +4262,7 @@ bool ConstraintSystem::generateConstraints(
     return false;
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 Expr *ConstraintSystem::generateConstraints(Expr *expr, DeclContext *dc) {
@@ -4307,8 +4308,7 @@ bool ConstraintSystem::generateConstraints(StmtCondition condition,
 
     case StmtConditionElement::CK_HasSymbol: {
       Expr *symbolExpr = condElement.getHasSymbolInfo()->getSymbolExpr();
-      auto target = SyntacticElementTarget(symbolExpr, dc, CTP_Unused, Type(),
-                                           /*isDiscarded=*/false);
+      auto target = SyntacticElementTarget(symbolExpr, dc, CTP_Unused, Type());
 
       if (generateConstraints(target))
         return true;
@@ -4319,8 +4319,7 @@ bool ConstraintSystem::generateConstraints(StmtCondition condition,
 
     case StmtConditionElement::CK_Boolean: {
       Expr *condExpr = condElement.getBoolean();
-      auto target = SyntacticElementTarget(condExpr, dc, CTP_Condition, boolTy,
-                                           /*isDiscarded=*/false);
+      auto target = SyntacticElementTarget(condExpr, dc, CTP_Condition, boolTy);
 
       if (generateConstraints(target, FreeTypeVariableBinding::Disallow))
         return true;

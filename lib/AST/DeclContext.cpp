@@ -163,7 +163,7 @@ GenericSignature DeclContext::getGenericSignatureOfContext() const {
     if (auto decl = dc->getAsDecl())
       if (auto GC = decl->getAsGenericContext())
         return GC->getGenericSignature();
-  } while ((dc = dc->getParent()));
+  } while ((dc = dc->getParentForLookup()));
 
   return nullptr;
 }
@@ -174,7 +174,7 @@ GenericEnvironment *DeclContext::getGenericEnvironmentOfContext() const {
     if (auto decl = dc->getAsDecl())
       if (auto GC = decl->getAsGenericContext())
         return GC->getGenericEnvironment();
-  } while ((dc = dc->getParent()));
+  } while ((dc = dc->getParentForLookup()));
 
   return nullptr;
 }
@@ -326,7 +326,7 @@ DeclContext *DeclContext::getParentForLookup() const {
   if (isa<NominalTypeDecl>(this)) {
     // If we are inside a nominal type that is inside a protocol,
     // skip the protocol.
-    if (isa<ProtocolDecl>(getParent()))
+    if (getParent()->getSelfProtocolDecl())
       return getModuleScopeContext();
   }
   return getParent();
@@ -472,6 +472,15 @@ void DeclContext::getSeparatelyImportedOverlays(
     SF->getSeparatelyImportedOverlays(declaring, overlays);
 }
 
+void DeclContext::assignLocalDiscriminators() {
+  auto &eval = getASTContext().evaluator;
+  evaluateOrDefault(eval, LocalDiscriminatorsRequest{this}, {});
+
+  // Also handle function/top-level bodies specially since they can be replaced.
+  if (isa<TopLevelCodeDecl, AbstractFunctionDecl>(this))
+    evaluateOrDefault(eval, BodyDiscriminatorsRequest{this}, {});
+}
+
 /// Determine whether the given context is generic at any level.
 bool DeclContext::isGenericContext() const {
   auto dc = this;
@@ -485,6 +494,11 @@ bool DeclContext::isGenericContext() const {
   } while ((dc = dc->getParentForLookup()));
 
   return false;
+}
+
+bool DeclContext::isEffectivelyGenericContext() const {
+  return isGenericContext() &&
+         getGenericSignatureOfContext()->isEffectivelyGeneric();
 }
 
 ResilienceExpansion DeclContext::getResilienceExpansion() const {
@@ -1008,6 +1022,7 @@ SourceRange IterableDeclContext::getBraces() const {
     return cast<ExtensionDecl>(this)->getBraces();
     break;
   }
+  llvm_unreachable("covered switch");
 }
 
 DeclRange IterableDeclContext::getCurrentMembersWithoutLoading() const {

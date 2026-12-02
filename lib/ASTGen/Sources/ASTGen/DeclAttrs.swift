@@ -206,6 +206,8 @@ extension ASTGenVisitor {
         return handle(self.generateSwiftNativeObjCRuntimeBaseAttr(attribute: node)?.asDeclAttribute)
       case .Diagnose:
         return handle(self.generateDiagnoseAttr(attribute: node)?.asDeclAttribute)
+      case .TailAllocated:
+        return handle(self.generateTailAllocatedAttr(attribute: node)?.asDeclAttribute)
       case .Target:
         return handle(self.generateTargetAttr(attribute: node)?.asDeclAttribute)
       case .Transpose:
@@ -226,6 +228,8 @@ extension ASTGenVisitor {
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .Once))
       case .Callable:
         return handle(self.generateCallableAttr(attribute: node)?.asDeclAttribute)
+      case .ScopeParams:
+        return handle(self.generateScopeParamsAttr(attribute: node)?.asDeclAttribute)
       case .Coroutine:
         return handle(self.generateSimpleDeclAttr(attribute: node, kind: .Coroutine))
       case nil where attrName == "_unavailableInEmbedded":
@@ -331,6 +335,7 @@ extension ASTGenVisitor {
         .UnsafeNonEscapableResult,
         .UsableFromInline,
         .Used,
+        .CArrayProjection,
         .WarnUnqualifiedAccess,
         .WeakLinked,
         .UnsafeSelfDependentResult:
@@ -432,7 +437,7 @@ extension ASTGenVisitor {
     case .typeAlias(let typealiasDecl):
       abiDecl = self.generate(typeAliasDecl: typealiasDecl)?.asDecl
     case .variable(let varDecl):
-      abiDecl = self.generate(variableDecl: varDecl)
+      abiDecl = self.generate(variableDecl: varDecl, isABIOnly: true)
     case .missing(_):
       // This error condition will have been diagnosed in SwiftSyntax.
       abiDecl = nil
@@ -2046,6 +2051,42 @@ extension ASTGenVisitor {
 
   /// E.g.:
   ///   ```
+  ///   @_tailAllocated(counts: _tailCounts, types: _HashTable.Word, Key, Value)
+  ///   ```
+  func generateTailAllocatedAttr(attribute node: AttributeSyntax) -> BridgedTailAllocatedAttr? {
+    self.generateWithLabeledExprListArguments(attribute: node) { args in
+      guard let countsArg = args.popFirst(), countsArg.label?.rawText == "counts",
+        let declRef = countsArg.expression.as(DeclReferenceExprSyntax.self),
+        declRef.argumentNames == nil, declRef.moduleSelector == nil,
+        !args.isEmpty
+      else {
+        // TODO: Diagnose.
+        return nil
+      }
+      var types: [BridgedTypeRepr] = []
+      while let arg = args.popFirst() {
+        guard types.isEmpty ? arg.label?.rawText == "types" : arg.label == nil,
+          let type = self.generateTypeRepr(expr: arg.expression)
+        else {
+          // TODO: Diagnose.
+          return nil
+        }
+        types.append(type)
+      }
+      let (countsName, countsNameLoc) = self.generateIdentifierAndSourceLoc(declRef.baseName)
+      return .createParsed(
+        self.ctx,
+        atLoc: self.generateSourceLoc(node.atSign),
+        range: self.generateAttrSourceRange(node),
+        countsName: countsName,
+        countsNameLoc: countsNameLoc,
+        types: types.lazy.bridgedArray(in: self)
+      )
+    }
+  }
+
+  /// E.g.:
+  ///   ```
   ///   @_target("avx2")
   ///   ```
   func generateTargetAttr(attribute node: AttributeSyntax) -> BridgedTargetAttr? {
@@ -2820,6 +2861,22 @@ extension ASTGenVisitor {
       atLoc: nil,
       range: self.generateSourceRange(node),
       kind: kind
+    )
+  }
+
+  /// E.g.:
+  ///   ```
+  ///   @_scopeParams(a, b)
+  ///   ```
+  func generateScopeParamsAttr(attribute node: AttributeSyntax) -> BridgedScopeParamsAttr? {
+    guard let params = self.generateScopeParams(attribute: node) else {
+      return nil
+    }
+    return .createParsed(
+      self.ctx,
+      atLoc: self.generateSourceLoc(node.atSign),
+      range: self.generateAttrSourceRange(node),
+      params: params.lazy.bridgedArray(in: self)
     )
   }
 

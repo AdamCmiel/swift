@@ -236,7 +236,8 @@ void Parser::parseTopLevelItems(SmallVectorImpl<ASTNode> &items) {
         /*emitOnlyErrors=*/true,
         /*downgradePlaceholderErrorsToWarnings=*/
         Context.LangOpts.Playground ||
-            Context.LangOpts.WarnOnEditorPlaceholder);
+            Context.LangOpts.WarnOnEditorPlaceholder,
+        /*delayFunctionBodies=*/false);
     if (hadSyntaxError) {
       // We might have emitted warnings in the C++ parser but no errors, in
       // which case we still have `hadAnyError() == false`. To avoid
@@ -390,6 +391,7 @@ ParserResult<AvailableAttr> Parser::parseExtendedAvailabilitySpecList(
       case AvailableAttr::Kind::NoAsync:
         return "noasync";
       }
+      llvm_unreachable("covered switch");
     };
 
     if (ArgumentKind == IsInvalid) {
@@ -1082,6 +1084,7 @@ Parser::parseStorageRestrictionsAttribute(SourceLoc AtLoc, SourceLoc Loc) {
       status.setIsParseError();
       return status;
     }
+    llvm_unreachable("covered switch");
   };
 
   ParserStatus argumentStatus = parseArgument();
@@ -2780,6 +2783,7 @@ ParserStatus Parser::parseNewDeclAttribute(DeclAttributes &Attributes,
   case DeclAttrKind::RestatedObjCConformance:
   case DeclAttrKind::SynthesizedProtocol:
   case DeclAttrKind::ClangImporterSynthesizedType:
+  case DeclAttrKind::CArrayProjection:
   case DeclAttrKind::Custom:
     llvm_unreachable("virtual attributes should not be parsed "
                      "by attribute parsing code");
@@ -3317,7 +3321,8 @@ ParserStatus Parser::parseNewDeclAttribute(DeclAttributes &Attributes,
     if (CurDeclContext->isLocalContext()) {
       // Emit an error, but do not discard the attribute.  This enables
       // better recovery in the parser.
-      diagnose(Loc, diag::attr_name_only_at_non_local_scope, AttrName);
+      diagnose(Loc, diag::attr_name_only_at_non_local_scope,
+               '@' + AttrName.str());
     }
 
     if (!DiscardAttribute) {
@@ -3811,16 +3816,6 @@ ParserStatus Parser::parseNewDeclAttribute(DeclAttributes &Attributes,
 
     Decl *abiDecl = nullptr;
     Status |= parseDecl(/*atStart=*/true, /*ifConfigInAttr=*/true, [&](Decl *D){
-      // Look through a TopLevelCodeDecl.
-      // FIXME: Do we need to reparent these decls to match their counterparts?
-      //        Feels like there might be more to do here.
-      if (auto tlcd = dyn_cast<TopLevelCodeDecl>(D)) {
-        ASSERT(tlcd->getBody()->getNumElements() == 1
-                  && "TopLevelCodeDecl with != 1 element?");
-        D = tlcd->getBody()->getElements().front().dyn_cast<Decl *>();
-        if (!D)
-          return;
-      }
       // TODO: MacroExpansionDecl?
 
       // When parsing a compound decl, like a PBD, we'll get called for both the
@@ -4298,6 +4293,61 @@ ParserStatus Parser::parseNewDeclAttribute(DeclAttributes &Attributes,
       return makeParserSuccess();
     break;
   }
+  case DeclAttrKind::TailAllocated: {
+    // @_tailAllocated(counts: property, types: T...)
+    if (!consumeIfAttributeLParen()) {
+      diagnose(Loc, diag::attr_expected_lparen, AttrName,
+               DeclAttribute::isDeclModifier(DK));
+      return makeParserSuccess();
+    }
+    Identifier countsName;
+    SourceLoc countsNameLoc;
+    if (!(Tok.is(tok::identifier) && Tok.getText() == "counts" &&
+          peekToken().is(tok::colon))) {
+      diagnose(Tok.getLoc(), diag::attr_tail_allocated_expected_counts);
+      skipUntil(tok::r_paren);
+      consumeIf(tok::r_paren);
+      return makeParserSuccess();
+    }
+    consumeToken(tok::identifier);
+    consumeToken(tok::colon);
+    if (!Tok.is(tok::identifier)) {
+      diagnose(Tok.getLoc(), diag::attr_tail_allocated_expected_counts);
+      skipUntil(tok::r_paren);
+      consumeIf(tok::r_paren);
+      return makeParserSuccess();
+    }
+    countsNameLoc =
+        consumeIdentifier(countsName, /*diagnoseDollarPrefix=*/false);
+    if (!consumeIf(tok::comma) ||
+        !(Tok.is(tok::identifier) && Tok.getText() == "types" &&
+          peekToken().is(tok::colon))) {
+      diagnose(Tok.getLoc(), diag::attr_tail_allocated_expected_type);
+      skipUntil(tok::r_paren);
+      consumeIf(tok::r_paren);
+      return makeParserSuccess();
+    }
+    consumeToken(tok::identifier);
+    consumeToken(tok::colon);
+    SmallVector<TypeRepr *, 3> types;
+    do {
+      auto type = parseType(diag::expected_type);
+      if (type.isNull())
+        return makeParserSuccess();
+      types.push_back(type.get());
+    } while (consumeIf(tok::comma));
+    SourceLoc rParenLoc;
+    if (!consumeIf(tok::r_paren, rParenLoc)) {
+      diagnose(Tok.getLoc(), diag::attr_expected_rparen, AttrName,
+               /*isModifier=*/false);
+      return makeParserSuccess();
+    }
+    Attributes.add(TailAllocatedAttr::createParsed(
+        Context, AtLoc, SourceRange(Loc, rParenLoc), countsName, countsNameLoc,
+        types));
+    break;
+  }
+
   case DeclAttrKind::RawLayout: {
     if (!isAtAttributeLParen()) {
       diagnose(Loc, diag::attr_expected_lparen, AttrName,
@@ -4475,6 +4525,17 @@ ParserStatus Parser::parseNewDeclAttribute(DeclAttributes &Attributes,
     if (!DiscardAttribute)
       Attributes.add(new (Context) NonexhaustiveAttr(AtLoc, AttrRange, *mode));
 
+    break;
+  }
+
+  case DeclAttrKind::ScopeParams: {
+    SourceRange parens;
+    ScopeParamListRepr *params = nullptr;
+    Status |= parseScopeParamsAttrArgs(parens, params);
+    if (params && !DiscardAttribute) {
+      AttrRange = SourceRange(Loc, parens.End);
+      Attributes.add(new (Context) ScopeParamsAttr(AtLoc, AttrRange, params));
+    }
     break;
   }
 
@@ -5065,7 +5126,7 @@ bool Parser::parseConventionAttributeInternal(SourceLoc atLoc, SourceLoc attrLoc
 ///     'immortal'
 ///     '&'? (identifier | 'self')
 /// \endverbatim
-static std::optional<ScopeRepr> parseScope(Parser &P) {
+static std::optional<ScopeRepr> parseScope(Parser &P, StringRef attrName) {
   SourceLoc ampersandLoc;
   bool isAccess = P.consumeIf(tok::amp_prefix, ampersandLoc);
 
@@ -5088,7 +5149,7 @@ static std::optional<ScopeRepr> parseScope(Parser &P) {
     return ScopeRepr::forScopeName({ScopeName(name), loc});
   }
 
-  P.diagnose(P.Tok, diag::expected_scope);
+  P.diagnose(P.Tok, diag::expected_scope, attrName);
   return std::nullopt;
 }
 
@@ -5112,7 +5173,7 @@ static std::optional<ScopeRestrictionRepr> parseScopeRestriction(Parser &P) {
     P.consumeToken(tok::colon);
   }
 
-  auto scope = parseScope(P);
+  auto scope = parseScope(P, "_scoped");
   if (!scope)
     return std::nullopt;
   return ScopeRestrictionRepr(label, *scope);
@@ -5136,7 +5197,7 @@ static ParserStatus parseScopedTypeAttr(Parser &P, SourceLoc atLoc,
   }
 
   if (P.Tok.is(tok::r_paren)) {
-    P.diagnose(P.Tok, diag::expected_scope);
+    P.diagnose(P.Tok, diag::expected_scope, "_scoped");
     P.consumeToken(tok::r_paren);
     return makeParserSuccess();
   }
@@ -5163,6 +5224,93 @@ static ParserStatus parseScopedTypeAttr(Parser &P, SourceLoc atLoc,
     result = ScopedTypeAttr::create(P.Context, atLoc, attrLoc,
                                     {lParenLoc, rParenLoc}, restrictions);
   }
+  return status;
+}
+
+/// \verbatim
+///   access-scope-attribute-arguments:
+///     '(' scope ')'
+/// \endverbatim
+///
+/// Only returns an error for missing parentheses, returns success and leaves
+/// \p result unset for invalid arguments to avoid cascading parse failure.
+static ParserStatus parseAccessScopeTypeAttr(Parser &P, SourceLoc atLoc,
+                                             SourceLoc attrLoc,
+                                             TypeOrCustomAttr &result) {
+  SourceLoc lParenLoc = P.Tok.getLoc();
+  if (!P.consumeIfAttributeLParen()) {
+    P.diagnose(P.Tok, diag::attr_expected_lparen, "_accessScope",
+               /*DeclModifier=*/false);
+    return makeParserError();
+  }
+
+  auto scope = parseScope(P, "_accessScope");
+  SourceLoc rParenLoc;
+  if (scope && P.consumeIf(tok::r_paren, rParenLoc)) {
+    result = new (P.Context)
+        AccessScopeTypeAttr(atLoc, attrLoc, {lParenLoc, rParenLoc}, *scope);
+    return makeParserSuccess();
+  }
+
+  if (scope) {
+    P.diagnose(P.Tok, diag::attr_expected_rparen, "_accessScope",
+               /*DeclModifier=*/false);
+  }
+  P.skipUntil(tok::r_paren);
+  return P.consumeIf(tok::r_paren) ? makeParserSuccess() : makeParserError();
+}
+
+/// \verbatim
+///   scope-params-attribute-arguments:
+///     '(' identifier (',' identifier)* ')'
+/// \endverbatim
+///
+/// Only returns an error for missing parentheses, returns success and leaves
+/// \p result unset for invalid arguments to avoid cascading parse failure.
+ParserStatus Parser::parseScopeParamsAttrArgs(SourceRange &parens,
+                                              ScopeParamListRepr *&result) {
+  SourceLoc lParenLoc = Tok.getLoc();
+  if (!consumeIfAttributeLParen()) {
+    diagnose(Tok, diag::attr_expected_lparen, "_scopeParams",
+             /*DeclModifier=*/false);
+    return makeParserError();
+  }
+
+  if (Tok.is(tok::r_paren)) {
+    diagnose(Tok, diag::expected_scope_param);
+    consumeToken(tok::r_paren);
+    return makeParserSuccess();
+  }
+
+  SmallVector<Located<ScopeName>, 2> params;
+  bool invalidParam = false;
+  SourceLoc rParenLoc;
+  auto status = parseList(
+      tok::r_paren, lParenLoc, rParenLoc, /*AllowSepAfterLast=*/false,
+      {diag::attr_expected_rparen, {"_scopeParams", /*DeclModifier=*/false}},
+      [&]() -> ParserStatus {
+        if (Tok.isNot(tok::identifier)) {
+          diagnose(Tok, diag::expected_scope_param);
+          invalidParam = true;
+          return makeParserError();
+        }
+
+        if (Tok.isContextualKeyword("immortal")) {
+          diagnose(Tok, diag::immortal_scope_param);
+          diagnose(Tok, diag::backticks_to_escape)
+              .fixItReplace(Tok.getLoc(), "`immortal`");
+          invalidParam = true;
+        }
+        Identifier name;
+        auto loc = consumeIdentifier(name, /*diagnoseDollarPrefix=*/false);
+        params.push_back({ScopeName(name), loc});
+        return makeParserSuccess();
+      });
+  if (status.isError() || invalidParam)
+    return status;
+
+  parens = {lParenLoc, rParenLoc};
+  result = ScopeParamListRepr::create(Context, params);
   return status;
 }
 
@@ -5486,9 +5634,21 @@ ParserStatus Parser::parseTypeAttribute(TypeOrCustomAttr &result,
     return makeParserSuccess();
   }
 
+  // TODO: Don't allocate / diagnose when justChecking?
   case TypeAttrKind::Scoped:
-    // TODO: Don't allocate / diagnose when justChecking?
     return parseScopedTypeAttr(*this, AtLoc, attrLoc, result);
+
+  case TypeAttrKind::AccessScope:
+    return parseAccessScopeTypeAttr(*this, AtLoc, attrLoc, result);
+
+  case TypeAttrKind::ScopeParams: {
+    SourceRange parens;
+    ScopeParamListRepr *params = nullptr;
+    auto status = parseScopeParamsAttrArgs(parens, params);
+    if (params)
+      result = new (Context) ScopeParamsTypeAttr(AtLoc, attrLoc, parens, params);
+    return status;
+  }
 
   case TypeAttrKind::Convention: {
     ConventionTypeAttr *convention = nullptr;
@@ -6076,7 +6236,7 @@ static void diagnoseOperatorFixityAttributes(Parser &P,
     if (it != fixityAttrs.begin()) {
       auto *attr = *it;
       P.diagnose(attr->getLocation(), diag::mutually_exclusive_decl_attrs, attr,
-                 fixityAttrs.front(), attr->isDeclModifier())
+                 fixityAttrs.front())
           .fixItRemove(attr->getRange());
       attr->setInvalid();
     }
@@ -9171,6 +9331,7 @@ getCorrespondingLegacyAccessorKind(AccessorKind kind) {
   case AccessorKind::Mutate:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 static void diagnoseConflictingAccessors(Parser &P, AccessorDecl *first,
@@ -9356,10 +9517,11 @@ Parser::parseDeclVar(ParseDeclOptions Flags,
   // PatternBindingDecl in a TopLevelCodeDecl, since it represents executable
   // code.  The VarDecl and any accessor decls (for computed properties) go in
   // CurDeclContext.  @const/@section globals are not top-level, per SE-0492.
-  // We follow the same rule for @_extern.
+  // We follow the same rule for @_extern. A stub in an @abi attribute is not
+  // executable code, either.
   TopLevelCodeDecl *topLevelDecl = nullptr;
   if (allowTopLevelCode() && CurDeclContext->isModuleScopeContext() &&
-      !IsConst) {
+      !IsConst && !Flags.contains(PD_StubOnly)) {
     // The body of topLevelDecl will get set later.
     topLevelDecl = new (Context) TopLevelCodeDecl(CurDeclContext);
   }

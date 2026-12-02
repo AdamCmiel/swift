@@ -909,6 +909,10 @@ public:
   /// See `SILFunctionType::hasCalledAtMostOnceSemantics()`.
   bool hasCalledAtMostOnceSemantics() const;
 
+  /// Returns true if this SILType is a function type whose values are consumed
+  /// by a call. See `SILFunctionType::isCallConsuming()`.
+  bool isCallConsuming() const;
+
   /// Returns true if the type conforms to Deinitable, which means its values
   /// may be destroyed implicitly. Otherwise, its values must instead be
   /// consumed on every path that doesn't end in `unreachable`. A box is
@@ -992,6 +996,14 @@ public:
   /// invoked by releasing a reference. False if this only has default
   /// deinitialization.
   bool mayHaveCustomDeinit(const SILFunction &function) const;
+
+  bool mayHaveCustomAssign(const SILFunction &function) const;
+
+  /// True if this type may be a `@_rawLayout` type or (recursively) contain
+  /// one. Conservatively true for archetypes and types whose layout is opaque
+  /// in this function (e.g. resilient types from other modules). Currently
+  /// false for opaque existentials.
+  bool isOrContainsRawLayout(const SILFunction &function) const;
 
   /// Returns true if this type is an actor type. Returns false if this is any
   /// other type. This includes distributed actors. To check for distributed

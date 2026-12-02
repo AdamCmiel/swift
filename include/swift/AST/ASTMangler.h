@@ -215,6 +215,10 @@ public:
 
   ASTContext &getASTContext() { return Context; }
 
+  /// Whether the conformance contains a retroactive conformance anywhere, and
+  /// is therefore mangled after the generic arguments of a type.
+  static bool containsRetroactiveConformance(ProtocolConformanceRef conformance);
+
   void addTypeSubstitution(Type type, GenericSignature sig) {
     type = dropProtocolsFromAssociatedTypes(type, sig);
     addSubstitution(type.getPointer());
@@ -294,6 +298,9 @@ public:
                                              Type SelfType,
                                              Type GlobalActorBound,
                                              ModuleDecl *Module);
+
+  std::string mangleConversionThunk(CanSILFunctionType ThunkType, Type FromType,
+                                    Type ToType, ModuleDecl *Module);
 
   void appendDistributedThunk(const AbstractFunctionDecl *thunk,
                               bool asReference);
@@ -397,8 +404,9 @@ public:
   
   std::string mangleObjCRuntimeName(const NominalTypeDecl *Nominal);
 
-  std::string mangleTypeWithoutPrefix(Type type) {
-    appendType(type, nullptr);
+  std::string mangleTypeWithoutPrefix(Type type,
+                                      GenericSignature sig = nullptr) {
+    appendType(type, sig);
     return finalize();
   }
 

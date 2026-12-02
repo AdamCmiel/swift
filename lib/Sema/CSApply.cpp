@@ -154,23 +154,6 @@ Solution::computeSubstitutions(NullablePtr<ValueDecl> decl,
   return subs;
 }
 
-// Lazily instantiate function definitions for class template specializations.
-// Members of a class template specialization will be instantiated here (not
-// when imported). If this method has already be instantiated, then this is a
-// no-op.
-static void maybeInstantiateCXXMethodDefinition(ValueDecl *decl) {
-  if (const auto *constMethod =
-          dyn_cast_or_null<clang::CXXMethodDecl>(decl->getClangDecl())) {
-    auto method = const_cast<clang::CXXMethodDecl *>(constMethod);
-    // Make sure that this method is part of a class template specialization.
-    if (method->getTemplateInstantiationPattern())
-      decl->getASTContext()
-          .getClangModuleLoader()
-          ->getClangSema()
-          .InstantiateFunctionDefinition(method->getLocation(), method);
-  }
-}
-
 ConcreteDeclRef
 Solution::resolveConcreteDeclRef(ValueDecl *decl,
                                  ConstraintLocator *locator) const {
@@ -180,8 +163,6 @@ Solution::resolveConcreteDeclRef(ValueDecl *decl,
   // Get the generic signature of the decl and compute the substitutions.
   auto sig = decl->getInnermostDeclContext()->getGenericSignatureOfContext();
   auto subst = computeSubstitutions(decl, sig, locator);
-
-  maybeInstantiateCXXMethodDefinition(decl);
 
   // If this is a C++ function template, get it's specialization for the given
   // substitution map and update the decl accordingly.
@@ -1253,6 +1234,7 @@ namespace {
       case FunctionTypeIsolation::Kind::NonIsolatedNonsending:
         return ActorIsolation::forNonisolatedNonsending();
       }
+      llvm_unreachable("covered switch");
     }
 
     /// Build a "{ args in base.fn(args) }" single-expression curry thunk.
@@ -2586,7 +2568,8 @@ namespace {
         if (!selfTy->hasReferenceSemantics())
           flags = flags.withInOut(true);
 
-        auto selfParam = AnyFunctionType::Param(selfTy, Identifier(), flags);
+        auto selfParam =
+            AnyFunctionType::Param::bodyAccess(selfTy, Identifier(), flags);
         return FunctionType::get({selfParam}, /* yields */ {},
                                  resultTy->getResult(), resultTy->getExtInfo());
       };
@@ -2624,6 +2607,15 @@ namespace {
       using Component = KeyPathExpr::Component;
       auto *anchor = getAsExpr(memberLoc->getAnchor());
 
+      // The implicit key path spans the member reference that it resolves. If
+      // the anchor is a key path, that is only one of its components.
+      SourceLoc endLoc = anchor->getEndLoc();
+      if (auto *KPE = dyn_cast<KeyPathExpr>(anchor)) {
+        if (auto kpElt =
+                memberLoc->findFirst<LocatorPathElt::KeyPathComponent>())
+          endLoc = KPE->getComponents()[kpElt->getIndex()].getSourceRange().End;
+      }
+
       auto makeKeyPath = [&](ArrayRef<Component> components) -> Expr * {
         Type keyPathTy = paramType;
 
@@ -2646,7 +2638,7 @@ namespace {
         }
 
         auto *kp = KeyPathExpr::createImplicit(ctx, /*backslashLoc*/ dotLoc,
-                                               components, anchor->getEndLoc());
+                                               components, endLoc);
         kp->setType(keyPathTy);
         cs.cacheExprTypes(kp);
 
@@ -3524,6 +3516,12 @@ namespace {
         }
       }
 
+      // A `super.init` call from a Swift subclass of a C++ foreign reference
+      // type must construct the base subobject.
+      if (base->isSuperExpr() && !implicit && !SuppressDiagnostics)
+        TypeChecker::diagnoseForeignReferenceSuperInit(
+            ctor, nameLoc.getBaseNameLoc(), /*implicitlyGenerated=*/false);
+
       // Build a partial application of the delegated initializer.
       auto callee = resolveConcreteDeclRef(ctor, ctorLocator);
       Expr *ctorRef = buildOtherConstructorRef(overload.adjustedOpenedFullType, callee,
@@ -4278,6 +4276,14 @@ namespace {
         // Continue anyway.
       }
 
+      if (castKind == CheckedCastKind::Unresolved ||
+          castKind == CheckedCastKind::ValueCast) {
+        if (TypeChecker::noncopyableOptionalPayloadCastKind(fromType, toType, dc)) {
+          // Unwrapping an optional noncopyable would consume it, so don't
+          return expr;
+        }
+      }
+
       // Dig through the optionals in the from/to types.
       SmallVector<Type, 2> fromOptionals;
       fromType->lookThroughAllOptionalTypes(fromOptionals);
@@ -4803,6 +4809,13 @@ namespace {
       case CheckedCastKind::ValueCast:
         expr->setCastKind(castKind);
         break;
+      }
+
+      if (expr->getCastKind() == CheckedCastKind::ValueCast &&
+          TypeChecker::noncopyableOptionalPayloadCastKind(fromType, toType, dc)) {
+        // Unwrapping an optional noncopyable would consume it, so don't
+        cs.setType(expr, OptionalType::get(toType));
+        return expr;
       }
 
       return handleOptionalBindingsForCast(expr, simplifyType(cs.getType(expr)),
@@ -5362,7 +5375,7 @@ namespace {
 
       FunctionType::ExtInfo closureInfo;
       auto closureTy =
-          FunctionType::get({FunctionType::Param(baseTy)},
+          FunctionType::get({FunctionType::Param::bodyAccess(baseTy)},
                             /* yields */ {}, kpResultTy, closureInfo);
       auto closure = new (ctx)
           AutoClosureExpr(/*set body later*/nullptr, kpResultTy, dc);
@@ -5538,7 +5551,8 @@ namespace {
       }
 
       auto comp = KeyPathExpr::Component::forSubscript(
-          ctx, ref, args, resolvedTy, ctx.AllocateCopy(conformances));
+          ctx, ref, args, resolvedTy, ctx.AllocateCopy(conformances),
+          componentLoc);
       components.push_back(comp);
 
       auto unwrapCount =
@@ -8521,7 +8535,7 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
         return replacement;
       }
 
-      case DeclTypeCheckingSemantics::WithoutActuallyDiscarding: {
+      case DeclTypeCheckingSemantics::WithoutActuallyDeiniting: {
         // Resolve into body(convert(closure)), where the conversion is marked
         // as a deliberate drop of the exactly-once guarantee.
         auto *args = apply->getArgs();
@@ -8540,7 +8554,7 @@ Expr *ExprRewriter::finishApply(ApplyExpr *apply, Type openedType,
 
         auto *conversion =
             new (ctx) FunctionConversionExpr(exactlyOnce, atMostOnceTy);
-        conversion->setWithoutActuallyDiscarding();
+        conversion->setWithoutActuallyDeiniting();
         cs.setType(conversion, atMostOnceTy);
 
         auto *argList = ArgumentList::forImplicitUnlabeled(ctx, {conversion});
@@ -8870,6 +8884,7 @@ bool ExprRewriter::isDistributedThunk(ConcreteDeclRef ref, Expr *context) {
   case ActorReferenceResult::EntersActor:
     return refResult.options.contains(ActorReferenceResult::Flags::Distributed);
   }
+  llvm_unreachable("covered switch");
 }
 
 // Return the precedence-yielding parent of 'expr', along with the index of
@@ -9850,8 +9865,7 @@ ExprWalker::rewriteTarget(SyntacticElementTarget target) {
 
       resultExpr = Rewriter.coerceToType(
           resultExpr, solution.simplifyType(convertType), locator);
-    } else if (cs.getType(resultExpr)->hasLValueType() &&
-               !target.isDiscardedExpr()) {
+    } else if (cs.getType(resultExpr)->hasLValueType()) {
       // We referenced an lvalue. Load it.
       resultExpr = Rewriter.coerceToType(
           resultExpr, cs.getType(resultExpr)->getRValueType(),
@@ -9913,9 +9927,8 @@ ConstraintSystem::applySolution(Solution &solution,
       if (diagnosedErrorsViaFixes)
         return std::nullopt;
 
-      // If we didn't manage to diagnose anything well, so fall back to
-      // diagnosing mining the system to construct a reasonable error message.
-      diagnoseFailureFor(target);
+      // If we didn't manage to diagnose anything well, emit the fallback.
+      produceFallbackDiagnostic(target.getLoc());
       return std::nullopt;
     }
   }

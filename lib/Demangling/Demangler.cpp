@@ -154,6 +154,7 @@ bool swift::Demangle::isFunctionAttr(Node::Kind kind) {
     case Node::Kind::AccessibleFunctionRecord:
     case Node::Kind::BackDeploymentThunk:
     case Node::Kind::BackDeploymentFallback:
+    case Node::Kind::BackDeploymentCopy:
     case Node::Kind::HasSymbolQuery:
     case Node::Kind::CoroFunctionPointer:
     case Node::Kind::DefaultOverride:
@@ -2673,7 +2674,10 @@ NodePointer Demangler::demangleMetatype() {
                              Ty->getChild(0));
     }
     case 'D':
+    case 'd':
       return createWithPoppedType(Node::Kind::TypeMetadataDemanglingCache);
+    case 'R':
+      return createWithPoppedType(Node::Kind::TypeMetadataMangledNameRef);
     case 'f':
       return createWithPoppedType(Node::Kind::FullTypeMetadata);
     case 'F':
@@ -3040,6 +3044,14 @@ NodePointer Demangler::demangleThunkOrSpecialization() {
       switch (nextChar()) {
       case 'I':
         return createWithChild(Node::Kind::SILThunkIdentity, popNode(isEntity));
+      case 'v': {
+        NodePointer Thunk = createNode(Node::Kind::ValueConversionThunk);
+        if (NodePointer GenSig = popNode(Node::Kind::DependentGenericSignature))
+          addChild(Thunk, GenSig);
+        addChild(Thunk, popNode(Node::Kind::Type));
+        addChild(Thunk, popNode(Node::Kind::Type));
+        return Thunk;
+      }
       default:
         return nullptr;
       }
@@ -3319,6 +3331,7 @@ NodePointer Demangler::demangleThunkOrSpecialization() {
       }
     case 'w':
       switch (nextChar()) {
+      case 'a': return createNode(Node::Kind::BackDeploymentCopy);
       case 'b': return createNode(Node::Kind::BackDeploymentThunk);
       case 'B': return createNode(Node::Kind::BackDeploymentFallback);
       case 'c':
@@ -3538,6 +3551,13 @@ NodePointer Demangler::demangleFunctionSpecialization() {
           }
           break;
         }
+        case FunctionSigSpecializationParamKind::DifferentiableFunctionProp: {
+          for (int I = 0; I != 3; ++I) {
+            paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Type));
+            paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Identifier));
+          }
+          continue;
+        }
         case FunctionSigSpecializationParamKind::ConstantPropKeyPath:
           paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Type));
           paramToAdd = addChild(paramToAdd, popNode(Node::Kind::Type));
@@ -3580,6 +3600,14 @@ NodePointer Demangler::demangleFuncSpecParam(Node::Kind Kind) {
       return addChild(Param, createNode(
         Node::Kind::FunctionSignatureSpecializationParamKind,
         uint64_t(FunctionSigSpecializationParamKind::EscapingClosureProp)));
+    case 'a':
+      // Consumes three (function identifier, component type) pairs, ordered
+      // original, JVP, VJP. The parameters will be added later.
+      return addChild(
+          Param,
+          createNode(Node::Kind::FunctionSignatureSpecializationParamKind,
+                     uint64_t(FunctionSigSpecializationParamKind::
+                                  DifferentiableFunctionProp)));
     case 'C': {
       // Consumes an identifier and multiple type parameters.
       // The parameters will be added later.

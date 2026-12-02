@@ -145,6 +145,11 @@ public class Instruction : CustomStringConvertible, Hashable {
     return bridged.mayRelease()
   }
 
+  /// True if this instruction allocates memory on the stack, e.g. an `alloc_stack`.
+  public final var isAllocatingStack: Bool {
+    return bridged.isAllocatingStack()
+  }
+
   public final var hasUnspecifiedSideEffects: Bool {
     return bridged.mayHaveSideEffects()
   }
@@ -175,16 +180,9 @@ public class Instruction : CustomStringConvertible, Hashable {
       return true
 
     case let builtin as BuiltinInst:
-      switch builtin.id {
-      case .CopyArray:
-        // Copying array elements only retains the elements. It cannot run any user code and
-        // therefore cannot observe a de-initializer running earlier.
-        return false
-      default:
-        // A memory accessing builtin can be an implicit load weak, a synchronization point or a
-        // pointer access.
-        return builtin.mayReadOrWriteMemory
-      }
+      // A memory accessing builtin can be an implicit load weak, a synchronization point or a
+      // pointer access.
+      return builtin.mayReadOrWriteMemory
 
     case let endBorrow as EndBorrowInst:
       // Accessing memory via an arbitrary pointer is a deinit barrier, because it may conflict
@@ -311,7 +309,7 @@ private struct FindPointerOrGlobalWalker : AddressUseDefWalker {
     switch accessBase {
     case .box, .stack, .class, .tail, .argument, .yield, .storeBorrow, .index:
       return .continueWalk
-    case .global, .pointer, .unidentified:
+    case .global, .pointer, .borrowMutateAccessor, .unidentified:
       return .abortWalk
     }
   }
@@ -366,6 +364,11 @@ public class SingleValueInstruction : Instruction, Value {
   public final func replace(with replacement: Value, _ context: some MutatingContext) {
     uses.replaceAll(with: replacement, context)
     context.erase(instruction: self)
+  }
+  
+  /// Replaces this instruction with an undef and erases the instruction.
+  public final func replaceWithUndef(_ context: some MutatingContext) {
+    replace(with: Undef.get(type: type, context), context)
   }
 }
 
@@ -619,6 +622,10 @@ final public class DiagnoseInst : Instruction, UnaryInstruction {
 
     /// The marked address is the destination of a second initialization of immutable storage.
     case letReinit
+
+    /// The marked address holds `self` in a derived class initializer, which may be used before `super.init`
+    /// initializes its superclass part.
+    case missingSuperInit
   }
 
   public var kind: DiagnoseKind { DiagnoseKind(rawValue: bridged.Diagnose_getKind())! }
@@ -754,6 +761,10 @@ final public class DebugValueInst : Instruction, DebugVariableInstruction, MetaI
     return bridged.DebugValue_hasVarInfo() ? bridged.DebugValue_getVarInfo() : nil
   }
 
+  /// The type of the variable: the stored variable type, the return type of the debug
+  /// reconstruction block or, otherwise, the operand type.
+  public var varType: Type { bridged.DebugValue_getVarType().type }
+
   public var debugReconstructionBlock: BasicBlock? {
     bridged.DebugValue_getDebugReconstructionBlock().block
   }
@@ -762,10 +773,34 @@ final public class DebugValueInst : Instruction, DebugVariableInstruction, MetaI
     bridged.DebugValue_getOrCreateDebugReconstructionBlock().block
   }
 
+  /// Destroys the debug reconstruction block, leaving the operand to describe the
+  /// variable directly. Only valid when the block does nothing but return its only
+  /// argument, as the block's return type is what carries the variable type.
+  public func clearDebugReconstructionBlock(_ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.DebugValue_clearDebugReconstructionBlock()
+    context.notifyInstructionChanged(self)
+  }
+
   public func stripDeref(index: Int) { bridged.DebugValue_stripDeref(index) }
   public func prependDeref(index: Int) { bridged.DebugValue_prependDeref(index) }
-  public func killOperand(index: Int, withType type: Type? = nil) {
+  public func killOperand(index: Int, withType type: Type? = nil,
+                          _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
     bridged.DebugValue_killOperand(index, type?.bridged ?? BridgedType())
+    context.notifyInstructionChanged(self)
+  }
+
+  /// Replaces this instruction with an equivalent one whose operand list is `values`,
+  /// and returns it. The reconstruction block must already match `values`.
+  /// This instruction is erased if the change can't be done in place.
+  public func replaceOperands(with values: [Value], _ context: some MutatingContext) -> DebugValueInst {
+    context.notifyInstructionsChanged()
+    let newInst = values.withBridgedValues {
+      bridged.DebugValue_replaceOperands($0)
+    }.getAs(DebugValueInst.self)
+    context.notifyInstructionChanged(newInst)
+    return newInst
   }
 }
 
@@ -920,10 +955,11 @@ final public class DeallocExistentialBoxInst : Instruction, UnaryInstruction, De
 //===----------------------------------------------------------------------===//
 
 @_semantics("fast_cast")
-public protocol LoadInstruction: SingleValueInstruction, UnaryInstruction {}
+public protocol LoadInstruction: SingleValueInstruction {}
 
 extension LoadInstruction {
-  public var address: Value { operand.value }
+  public var addressOperand: Operand { operands[0] }
+  public var address: Value { addressOperand.value }
 }
 
 final public class LoadInst : SingleValueInstruction, LoadInstruction {
@@ -1168,6 +1204,12 @@ class DeinitExistentialValueInst : Instruction {}
 final public
 class OpenExistentialAddrInst : SingleValueInstruction, UnaryInstruction {
   public var isImmutable: Bool { bridged.OpenExistentialAddr_isImmutable() }
+
+  public func set(isImmutable: Bool, context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.OpenExistentialAddr_setImmutable(isImmutable)
+    context.notifyInstructionChanged(self)
+  }
 }
 
 final public
@@ -1503,12 +1545,12 @@ class ConvertFunctionInst : SingleValueInstruction, UnaryInstruction {
     case withoutActuallyEscaping = 1
 
     /// The conversion turns an exactly-once function into an at-most-once function.
-    case withoutActuallyDiscarding = 2
+    case withoutActuallyDeiniting = 2
   }
 
   public var conversionKind: Kind { Kind(rawValue: bridged.ConvertFunctionInst_getConversionKind())! }
   public var withoutActuallyEscaping: Bool { conversionKind == .withoutActuallyEscaping }
-  public var withoutActuallyDiscarding: Bool { conversionKind == .withoutActuallyDiscarding }
+  public var withoutActuallyDeiniting: Bool { conversionKind == .withoutActuallyDeiniting }
 }
 
 final public
@@ -1701,9 +1743,8 @@ final public class PartialApplyInst : SingleValueInstruction, ApplySite {
     return semantics.hasValue ? semantics.value : nil
   }
 
-  /// True if the resulting closure can be called at most once, which is the case
-  /// for every kind of execution semantics.
-  public var hasCalledAtMostOnceSemantics: Bool { executionSemantics != nil }
+  /// True if the resulting closure can't be copied.
+  public var isNoncopyable: Bool { type.isMoveOnly }
 
   /// Warning: isOnStack returns false for all closures prior to ClosureLifetimeFixup, even if they capture on-stack
   /// addresses and need to be diagnosed as non-escaping closures. Use mayEscape to determine whether a closure is
@@ -1760,6 +1801,50 @@ final public class ApplyInst : SingleValueInstruction, FullApplySite {
   public var specializationInfo: SpecializationInfo { bridged.ApplyInst_getSpecializationInfo() }
 
   public override var mayCallFunction: Bool { true }
+
+  /// A non-trivial object typed self of a borrow accessor with guaranteed result.
+  public var selfObjectOfGuaranteedBorrowAccessorResult: Operand? {
+    guard hasGuaranteedResult, !type.isTrivial(in: parentFunction),
+          let selfOperand = selfArgumentOperand, !selfOperand.value.type.isAddress else {
+      return nil
+    }
+    return selfOperand
+  }
+
+  /// A non-trivial address typed self of a borrow accessor with guaranteed result.
+  public var selfAddressOfGuaranteedBorrowAccessorResult: Value? {
+    guard hasGuaranteedResult, !type.isTrivial(in: parentFunction),
+          let selfAddress = selfArgument, selfAddress.type.isAddress else {
+      return nil
+    }
+    return selfAddress
+  }
+
+  /// The self of a borrow or mutate accessor with an address result.
+  public var selfOfBorrowMutateAccessorAddressResult: Value? {
+    guard functionConvention.hasAddressResult else {
+      return nil
+    }
+    return selfArgument
+  }
+
+  /// The address-typed self of a borrow or mutate accessor with an address result.
+  public var selfAddressOfBorrowMutateAccessorAddressResult: Value? {
+    guard functionConvention.hasAddressResult,
+          let selfAddress = selfArgument, selfAddress.type.isAddress else {
+      return nil
+    }
+    return selfAddress
+  }
+
+  /// The object-typed self of a borrow or mutate accessor with an address result.
+  public var selfObjectOfBorrowMutateAccessorAddressResult: Value? {
+    guard functionConvention.hasAddressResult,
+          let selfObject = selfArgument, !selfObject.type.isAddress else {
+      return nil
+    }
+    return selfObject
+  }
 }
 
 final public class FunctionExtractIsolationInst : SingleValueInstruction {}
@@ -1840,6 +1925,9 @@ final public class CopyableToMoveOnlyWrapperAddrInst
   : SingleValueInstruction, UnaryInstruction {}
 
 final public class MoveOnlyWrapperToCopyableAddrInst
+  : SingleValueInstruction, UnaryInstruction {}
+
+final public class ValueToAddressInst
   : SingleValueInstruction, UnaryInstruction {}
 
 final public class UncheckedOwnershipInst: SingleValueInstruction, UnaryInstruction {}
@@ -2059,12 +2147,34 @@ final public class BeginBorrowInst : SingleValueInstruction, UnaryInstruction, B
 
 final public class LoadBorrowInst : SingleValueInstruction, LoadInstruction, BeginBorrowInstruction {
 
+  /// The optional value hint.
+  ///
+  /// If not nil, the loaded value is exactly the value of the value hint.
+  /// This is used if the `load_borrow` cannot be replaced by the value hint in OSSA because it would violate
+  /// ownership rules, e.g. if the value hint is consumed (e.g. by a `store`) before the `load_borrow`.
+  /// The value hint is not an ownership use, i.e. it does not need to be alive at the `load_borrow`.
+  public var valueHint: Value? { operands.count == 2 ? operands[1].value : nil }
+
+  /// Sets the value hint, which must have the same type as the `load_borrow`.
+  /// The caller is responsible that the loaded value is exactly the value of `valueHint`.
+  public func set(valueHint: Value, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.LoadBorrow_setValueHint(valueHint.bridged)
+    context.notifyInstructionChanged(self)
+  }
+
   // True if the invariants on `load_borrow` have not been checked and should not be strictly enforced.
   //
   // This can only occur during raw SIL before move-only checking occurs. Developers can write incorrect
   // code using noncopyable types that consumes or mutates a memory location while that location is borrowed,
   // but the move-only checker must diagnose those problems before canonical SIL is formed.
   public var isUnchecked: Bool { bridged.LoadBorrowInst_isUnchecked() }
+
+  public func set(isUnchecked: Bool, _ context: some MutatingContext) {
+    context.notifyInstructionsChanged()
+    bridged.LoadBorrowInst_setUnchecked(isUnchecked)
+    context.notifyInstructionChanged(self)
+  }
 
   public var scopeEndingOperands: LazyFilterSequence<UseList> { uses.endingLifetime }
 }
@@ -2109,6 +2219,16 @@ final public class BeginAccessInst : SingleValueInstruction, UnaryInstruction {
     context.notifyInstructionsChanged()
     bridged.BeginAccess_setAccessKind(accessKind.rawValue)
     context.notifyInstructionChanged(self)
+  }
+
+  /// True if the access scope forbids mutating the memory.
+  public var isReadOnly: Bool {
+    switch accessKind {
+    case .modify, .deinit:
+      return false
+    case .read, .`init`:
+      return true
+    }
   }
 
   // The raw values must match SILAccessEnforcement.

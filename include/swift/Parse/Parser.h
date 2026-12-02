@@ -1154,6 +1154,10 @@ public:
   ParserResult<LifetimeEntry> parseLifetimeEntry(SourceLoc loc,
                                                  bool allowIndices);
 
+  /// Parse the arguments of the `@_scopeParams` decl and type attributes.
+  ParserStatus parseScopeParamsAttrArgs(SourceRange &parens,
+                                        ScopeParamListRepr *&result);
+
   /// Parse a specific attribute.
   ParserStatus parseDeclAttribute(DeclAttributes &Attributes, SourceLoc AtLoc,
                                   SourceLoc AtEndLoc,
@@ -1394,13 +1398,6 @@ public:
   ParserResult<TypeRepr>
   parseType(Diag<> MessageID,
             ParseTypeReason reason = ParseTypeReason::Unspecified);
-
-  /// Parse a type optionally prefixed by a list of named opaque parameters. If
-  /// no params present, return 'type'. Otherwise, return 'type-named-opaque'.
-  ///
-  ///   type-named-opaque:
-  ///     generic-params type
-  ParserResult<TypeRepr> parseTypeWithOpaqueParams(Diag<> MessageID);
 
   ParserResult<TypeRepr>
     parseTypeSimpleOrComposition(Diag<> MessageID, ParseTypeReason reason);

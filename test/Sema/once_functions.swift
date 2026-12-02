@@ -1,4 +1,5 @@
 // RUN: %target-typecheck-verify-swift -enable-experimental-feature OnceFunctions
+// RUN: %target-typecheck-verify-swift -enable-experimental-feature OnceFunctions -solver-enable-promote-supertypes
 
 // REQUIRES: swift_feature_OnceFunctions
 
@@ -80,7 +81,7 @@ func impliedEscaping(atMostOnceFn: @escaping @callable(once) () -> Void) {
 
 protocol P {
   func run(_: @callable(once) () -> Void)
-  // expected-note@-1 {{protocol requires function 'run' with type '(consuming @callable(once) () -> Void) -> ()'}}
+  // expected-note@-1 {{protocol requires function 'run' with type '(@callable(once) () -> Void) -> ()'}}
 }
 
 struct S1: P { // expected-error {{type 'S1' does not conform to protocol 'P'}} expected-note {{add stubs for conformance}}
@@ -160,7 +161,7 @@ struct TestWitnessAndAssociatedTypeMismatch : PA { // expected-error {{type 'Tes
 protocol PR {
   func f(_: (Int) -> Int)
   func g(_: @callable(once) (Int) -> Int)
-  // expected-note@-1 {{protocol requires function 'g' with type '(consuming @callable(once) (Int) -> Int) -> ()'}}
+  // expected-note@-1 {{protocol requires function 'g' with type '(@callable(once) (Int) -> Int) -> ()'}}
 }
 
 struct TestDifferentWitnesses : PR { // expected-error {{type 'TestDifferentWitnesses' does not conform to protocol 'PR'}}
@@ -184,7 +185,7 @@ protocol PA_Contravariant {
 struct TestContravariantAssociatedTypeInference : PA_Contravariant { // expected-error {{type 'TestContravariantAssociatedTypeInference' does not conform to protocol 'PA_Contravariant'}}
   // expected-note@-1 {{add stubs for conformance}}
   func f(_: (@callable(once) (Int) -> Int) -> Void) { }
-  // expected-note@-1 {{candidate has non-matching type '((consuming @callable(once) (Int) -> Int) -> Void) -> ()' [with A = (Int) -> Int]}}
+  // expected-note@-1 {{candidate has non-matching type '((@callable(once) (Int) -> Int) -> Void) -> ()' [with A = (Int) -> Int]}}
 }
 
 protocol P_PlainResult {
@@ -303,21 +304,48 @@ func exactlyOnceArgumentConversions(fn: @escaping () -> Void, exactlyOnce: @once
 }
 
 func exactlyOnceOwnership(
-  _: borrowing @once () -> Void,
-  // expected-error@-1 {{'@once' cannot be used together with 'borrowing'}}
+  _: borrowing @once () -> Void, // Ok
   _: consuming @once () -> Void, // Ok
   _: inout @once () -> Void // Ok
 ) {}
 
 func exactlyOnceTupleOwnership(
-  _: (borrowing @once () -> Void) -> Void
-  // expected-error@-1 {{'@once' cannot be used together with 'borrowing'}}
+  _: (borrowing @once () -> Void) -> Void // Ok
 ) {}
+
+func atMostOnceOwnership(
+  _: borrowing @callable(once) () -> Void, // Ok
+  _: borrowing @escaping @callable(once) () -> Void, // Ok
+  _: (borrowing @callable(once) () -> Void) -> Void // Ok
+) {}
+
+// A borrowed function value can't be called, but its type and isolation can
+// be queried, and it can be passed to another borrowing parameter.
+func borrowedQueries(
+  _ exactlyOnce: borrowing @escaping @once () -> Void,
+  _ atMostOnce: borrowing @escaping @isolated(any) @callable(once) () -> Void
+) {
+  let _: (@once () -> Void).Type = type(of: exactlyOnce)
+  let _: (@isolated(any) @callable(once) () -> Void).Type = type(of: atMostOnce)
+  let _: (any Actor)? = atMostOnce.isolation
+  let _: Int = MemoryLayout<@once () -> Void>.size
+  // expected-error@-1 {{type '@once () -> Void' does not conform to protocol 'Deinitable'}}
+  let _: Int = MemoryLayout<@callable(once) () -> Void>.size
+}
+
+func borrowedForwarding(_ f: borrowing @once () -> Void) {
+  func inspect(_: borrowing @once () -> Void) {}
+  func inspectAtMostOnce(_: borrowing @callable(once) () -> Void) {}
+
+  inspect(f) // Ok
+  inspectAtMostOnce(f)
+  // expected-error@-1 {{invalid conversion from '@once' function of type '@once () -> Void' to function type '@callable(once) () -> Void'}}
+}
 
 // exactly-once parameters are `consuming` by default.
 protocol P_ExactlyOnce {
   func run(_: @once () -> Void)
-  // expected-note@-1 {{protocol requires function 'run' with type '(consuming @once () -> Void) -> ()'}}
+  // expected-note@-1 {{protocol requires function 'run' with type '(@once () -> Void) -> ()'}}
   func runNested(_: (@once () -> Void) -> Void)
 }
 
@@ -438,7 +466,7 @@ func conversionJoin(
 // Parameters
 protocol Completable {
   func onCompletion(_ body: @once () -> Void)
-  // expected-note@-1 2 {{protocol requires function 'onCompletion' with type '(consuming @once () -> Void) -> ()'}}
+  // expected-note@-1 2 {{protocol requires function 'onCompletion' with type '(@once () -> Void) -> ()'}}
 }
 
 struct Request: Completable {
@@ -454,7 +482,7 @@ struct Broadcast: Completable { // expected-error {{type 'Broadcast' does not co
 struct Retry: Completable { // expected-error {{type 'Retry' does not conform to protocol 'Completable'}}
   // expected-note@-1 {{add stubs for conformance}}
   func onCompletion(_ body: @callable(once) () -> Void) {}
-  // expected-note@-1 {{candidate has non-matching type '(consuming @callable(once) () -> Void) -> ()'}}
+  // expected-note@-1 {{candidate has non-matching type '(@callable(once) () -> Void) -> ()'}}
 }
 
 protocol CompletableAtMostOnce {
@@ -548,24 +576,105 @@ func overloadRanking(
   func overloaded(_: @escaping @callable(once) () -> Void) -> Int { 0 }
   func overloaded(_: @escaping @once () -> Void) -> String { "" }
 
-  // The closest execution semantics win.
-  let _: Int = overloaded(plain)
-  let _: Int = overloaded(atMostOnce)
-  let _: String = overloaded(exactlyOnce)
+  // The closest execution semantics win. Each result is bound before its type
+  // is checked, so that the type doesn't choose the overload.
+  let overloadedPlain = overloaded(plain)
+  let _: Int = overloadedPlain
+  let overloadedAtMostOnce = overloaded(atMostOnce)
+  let _: Int = overloadedAtMostOnce
+  let overloadedExactlyOnce = overloaded(exactlyOnce)
+  let _: String = overloadedExactlyOnce
 
   func plainOverloaded(_: @escaping () -> Void) -> Int { 0 }
   func plainOverloaded(_: @escaping @once () -> Void) -> String { "" }
 
-  let _: Int = plainOverloaded(plain)
-  let _: String = plainOverloaded(atMostOnce)
-  let _: String = plainOverloaded(exactlyOnce)
+  let plainOverloadedPlain = plainOverloaded(plain)
+  let _: Int = plainOverloadedPlain
+  let plainOverloadedAtMostOnce = plainOverloaded(atMostOnce)
+  let _: String = plainOverloadedAtMostOnce
+  let plainOverloadedExactlyOnce = plainOverloaded(exactlyOnce)
+  let _: String = plainOverloadedExactlyOnce
 
   // A closure literal adopts either contextual type, so the less restrictive
   // overload wins because it's more specialized.
-  let _: Int = overloaded { }
-  let _: Int = plainOverloaded { }
-  let _: Int = overloaded { @callable(once) in }
-  let _: String = overloaded { @once in }
+  let overloadedClosure = overloaded { }
+  let _: Int = overloadedClosure
+  let plainOverloadedClosure = plainOverloaded { }
+  let _: Int = plainOverloadedClosure
+  let overloadedAtMostOnceClosure = overloaded { @callable(once) in }
+  let _: Int = overloadedAtMostOnceClosure
+  let overloadedExactlyOnceClosure = overloaded { @once in }
+  let _: String = overloadedExactlyOnceClosure
+}
+
+// Overloads can differ only in whether a closure parameter has execution
+// semantics.
+func plainOrOnce(_: () -> Void) -> Int { 0 }
+func plainOrOnce(_: @once () -> Void) -> String { "" }
+func plainOrAtMostOnce(_: () -> Void) -> Int { 0 }
+func plainOrAtMostOnce(_: @callable(once) () -> Void) -> String { "" }
+
+func callPlainOrOnce(plain: () -> Void, exactlyOnce: @once () -> Void) {
+  let plainOrOnceClosure = plainOrOnce { }
+  let _: Int = plainOrOnceClosure
+  let plainOrOncePlain = plainOrOnce(plain)
+  let _: Int = plainOrOncePlain
+  let plainOrOnceExactlyOnce = plainOrOnce(exactlyOnce)
+  let _: String = plainOrOnceExactlyOnce
+  let plainOrAtMostOnceClosure = plainOrAtMostOnce { }
+  let _: Int = plainOrAtMostOnceClosure
+}
+
+// Passing a closure value to a parameter with execution semantics isn't
+// scored as a conversion, so a concrete type's method still wins over a
+// protocol extension method with a plain closure parameter.
+protocol WithValue {
+  func withValue(_ body: () -> Void)
+  func withResult<R>(_ body: () -> R) -> R?
+}
+
+extension WithValue {
+  @available(*, deprecated, message: "unexpectedly selected")
+  func withValue(_ body: () -> Void) {}
+
+  @available(*, deprecated, message: "unexpectedly selected")
+  func withResult<R>(_ body: () -> R) -> R? { nil }
+}
+
+struct ConcreteWithValue: WithValue {
+  func withValue(_ body: @callable(once) () -> Void) { body() }
+  func withResult<R>(_ body: @callable(once) () -> R) -> R? { body() }
+}
+
+func callConcreteWithValue(
+  _ value: ConcreteWithValue, _ body: () -> Void, _ result: () -> Int
+) {
+  value.withValue(body) // Ok
+  _ = value.withResult(result) // Ok
+}
+
+// Execution semantics are ignored when they're all that keep either overload
+// from being more specialized than the other, so a synchronous overload with
+// an exactly-once closure parameter is still more specialized than an `async`
+// one with a plain closure parameter.
+func syncOrAsync(_ body: @once () -> Void) -> Int { 0 }
+func syncOrAsync(_ body: () async -> Void) async -> String { "" }
+
+func optionalSyncOrAsync(_ body: consuming (@callable(once) () -> Void)?) -> Int { 0 }
+func optionalSyncOrAsync(_ body: (() async -> Void)?) async -> String { "" }
+
+func packSyncOrAsync<each T>(_ v: repeat each T, operation: @once () -> Void) -> Int { 0 }
+func packSyncOrAsync<each T>(_ v: repeat each T, operation: () async -> Void) async -> String { "" }
+
+func callSyncOrAsync(_ plain: @escaping () -> Void) async {
+  let syncOrAsyncClosure = syncOrAsync { }
+  let _: Int = syncOrAsyncClosure
+  let optionalSyncOrAsyncClosure = optionalSyncOrAsync { }
+  let _: Int = optionalSyncOrAsyncClosure
+  let optionalSyncOrAsyncPlain = optionalSyncOrAsync(plain)
+  let _: Int = optionalSyncOrAsyncPlain
+  let packSyncOrAsyncClosure = packSyncOrAsync(1, 2) { }
+  let _: Int = packSyncOrAsyncClosure
 }
 
 // MARK: - Existential conversions
@@ -874,4 +983,190 @@ func copyOperator(
 ) {
   _ = copy exactlyOnce // expected-error {{'copy' cannot be applied to non-'Copyable' types}}
   _ = copy atMostOnce // expected-error {{'copy' cannot be applied to non-'Copyable' types}}
+}
+
+// MARK: - Casts
+
+// Casting a value of a non-'Copyable' type requires NoncopyableCasting (see
+// test/SIL/callable_once_attr_consuming_captures.swift).
+
+func casts(
+  _ exactlyOnce: @once () -> Void,
+  _ atMostOnce: @callable(once) () -> Void
+) {
+  _ = exactlyOnce is Int
+  // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = atMostOnce is Int
+  // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = exactlyOnce as? Int
+  // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = atMostOnce as? Int
+  // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = exactlyOnce as! Int
+  // expected-warning@-1 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = atMostOnce as! Int
+  // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+}
+
+func andAtMostOnce(
+  _ lhs: Bool, _ rhs: @autoclosure @callable(once) () -> Bool
+) -> Bool {
+  lhs ? rhs() : false
+}
+
+// An `is` check of a function consumes it, so the autoclosure does too.
+func isCheckInAtMostOnceAutoclosure(
+  _ exactlyOnce: @once () -> Void,
+  _ atMostOnce: @callable(once) () -> Void
+) {
+  _ = andAtMostOnce(true, exactlyOnce is Int)
+  // expected-error@-1 {{consumed capture 'exactlyOnce' of 'Deinitable'-conforming closure has non-'Deinitable' type '@once () -> Void'}}
+  // expected-warning@-2 {{cast from '@once () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-3 {{non-'Copyable' types cannot be conditionally cast}}
+  _ = andAtMostOnce(true, atMostOnce is Int)
+  // expected-warning@-1 {{cast from '@callable(once) () -> Void' to unrelated type 'Int' always fails}}
+  // expected-error@-2 {{non-'Copyable' types cannot be conditionally cast}}
+}
+
+// MARK: - rethrows
+
+struct RethrowsError: Error {}
+
+// A `rethrows` function can call and forward its own parameters with
+// execution semantics, which are implicitly `consuming`.
+
+func rethrowsCallOnce<R>(_ body: @once () throws -> R) rethrows -> R {
+  try body()
+}
+
+func rethrowsCallAtMostOnce<R>(
+  _ body: @callable(once) () throws -> R
+) rethrows -> R? {
+  Bool.random() ? try body() : nil
+}
+
+func rethrowsForwardOnce<R>(_ body: @once () throws -> R) rethrows -> R {
+  try rethrowsCallOnce(body)
+}
+
+func rethrowsForwardOnceInClosure<R>(
+  _ body: @once () throws -> R
+) rethrows -> R {
+  try rethrowsCallOnce { try body() }
+}
+
+func rethrowsForwardAtMostOnce<R>(
+  _ body: @callable(once) () throws -> R
+) rethrows -> R? {
+  try rethrowsCallAtMostOnce(body)
+}
+
+func rethrowsCallOptional(
+  _ body: consuming (@callable(once) () throws -> Void)?
+) rethrows {
+  try body?()
+}
+
+func rethrowsCallConsumed<R>(_ body: @once () throws -> R) rethrows -> R {
+  try (consume body)()
+}
+
+func rethrowsForwardConsumed<R>(_ body: @once () throws -> R) rethrows -> R {
+  try rethrowsCallOnce(consume body)
+}
+
+// A parameter that's modified no longer holds the argument.
+func rethrowsCallReassigned(
+  _ body: @callable(once) () throws -> Void
+) rethrows {
+  body = { throw RethrowsError() }
+  try body() // expected-error {{call can throw, but the error is not handled; a function declared 'rethrows' may only throw if its parameter does}}
+}
+
+func rethrowsCallReassignedInClosure(
+  _ body: @callable(once) () throws -> Void
+) rethrows {
+  func reassign() { body = { throw RethrowsError() } }
+  reassign()
+  try body() // expected-error {{call can throw, but the error is not handled; a function declared 'rethrows' may only throw if its parameter does}}
+}
+
+func callRethrowsWithoutThrowing() {
+  _ = rethrowsCallOnce { 1 }
+  _ = rethrowsForwardOnce { 1 }
+  _ = rethrowsForwardOnceInClosure { 1 }
+  _ = rethrowsForwardAtMostOnce { 1 }
+  _ = rethrowsCallConsumed { 1 }
+  _ = rethrowsForwardConsumed { 1 }
+  rethrowsCallOptional(nil)
+  rethrowsCallOptional { }
+}
+
+func callRethrowsWithThrowing() throws {
+  _ = try rethrowsCallOnce { throw RethrowsError() }
+  _ = try rethrowsForwardOnce { throw RethrowsError() }
+  _ = try rethrowsForwardAtMostOnce { throw RethrowsError() }
+  try rethrowsCallOptional { throw RethrowsError() }
+}
+
+func callRethrowsMissingTry() {
+  rethrowsForwardOnce { throw RethrowsError() }
+  // expected-error@-1 {{call can throw, but it is not marked with 'try' and the error is not handled}}
+  // expected-note@-2 {{call is to 'rethrows' function, but argument function can throw}}
+}
+
+// MARK: - Printing
+
+// Diagnostics don't print the `consuming` that at-most-once semantics imply.
+
+func printedAndAtMostOnce(
+  _ lhs: Bool, _ rhs: @autoclosure @callable(once) () -> Bool
+) -> Bool {
+  lhs ? rhs() : false
+}
+
+func printedExplicitlyConsuming(_: consuming @once () -> Void) {}
+func printedBorrowing(_: borrowing @once () -> Void) {}
+func printedBorrowingInFunctionType(
+  _: (borrowing @callable(once) () -> Void) -> Void
+) {}
+func printedInOut(_: inout @callable(once) () -> Void) {}
+func printedExplicitlyConsumingInFunctionType(
+  _: (consuming @callable(once) () -> Void) -> Void
+) {}
+
+// A typealias or `sending` doesn't imply `consuming`, so it's printed.
+typealias PrintedAtMostOnce = @callable(once) () -> Void
+
+func printedAlias(_: PrintedAtMostOnce) {}
+func printedConsumingAlias(_: consuming PrintedAtMostOnce) {}
+func printedConsumingSending(
+  _: consuming sending @escaping @callable(once) () -> Void
+) {}
+
+func printedTypes() {
+  let _: Int = printedAndAtMostOnce
+  // expected-error@-1 {{cannot convert value of type '(Bool, @autoclosure @callable(once) () -> Bool) -> Bool' to specified type 'Int'}}
+  let _: Int = printedExplicitlyConsuming
+  // expected-error@-1 {{cannot convert value of type '(@once () -> Void) -> ()' to specified type 'Int'}}
+  let _: Int = printedInOut
+  // expected-error@-1 {{cannot convert value of type '(inout @callable(once) () -> Void) -> ()' to specified type 'Int'}}
+  let _: Int = printedBorrowing
+  // expected-error@-1 {{cannot convert value of type '(borrowing @once () -> Void) -> ()' to specified type 'Int'}}
+  let _: Int = printedBorrowingInFunctionType
+  // expected-error@-1 {{cannot convert value of type '((borrowing @callable(once) () -> Void) -> Void) -> ()' to specified type 'Int'}}
+  let _: Int = printedExplicitlyConsumingInFunctionType
+  // expected-error@-1 {{cannot convert value of type '((@callable(once) () -> Void) -> Void) -> ()' to specified type 'Int'}}
+  let _: Int = printedAlias
+  // expected-error@-1 {{cannot convert value of type '(PrintedAtMostOnce) -> ()' (aka '(@callable(once) () -> ()) -> ()') to specified type 'Int'}}
+  let _: Int = printedConsumingAlias
+  // expected-error@-1 {{cannot convert value of type '(consuming PrintedAtMostOnce) -> ()' (aka '(@callable(once) () -> ()) -> ()') to specified type 'Int'}}
+  let _: Int = printedConsumingSending
+  // expected-error@-1 {{cannot convert value of type '(consuming sending @escaping @callable(once) () -> Void) -> ()' to specified type 'Int'}}
 }

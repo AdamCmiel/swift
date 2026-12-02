@@ -34,6 +34,7 @@
 #include "swift/SILOptimizer/Analysis/DominanceAnalysis.h"
 #include "swift/SILOptimizer/Analysis/DestructorAnalysis.h"
 #include "swift/SILOptimizer/OptimizerBridging.h"
+#include "swift/SILOptimizer/PassManager/PassManager.h"
 #include "swift/SILOptimizer/Utils/CFGOptUtils.h"
 #include "swift/SILOptimizer/Utils/ConstantFolding.h"
 #include "swift/SILOptimizer/Utils/DebugOptUtils.h"
@@ -901,26 +902,21 @@ static bool useHasTransitiveOwnership(const SILInstruction *inst) {
          isa<MoveValueInst>(inst);
 }
 
-static bool shouldDestroyPartialApplyCapturedArg(SILValue arg,
-                                                 SILParameterInfo paramInfo,
-                                                 const SILFunction &F) {
-  // If we have a non-trivial type and the argument is passed in @inout, we do
-  // not need to destroy it here. This is something that is implicit in the
-  // partial_apply design that will be revisited when partial_apply is
-  // redesigned.
-  if (paramInfo.isIndirectMutating())
+/// Returns true if the context of an escaping closure owns a capture of
+/// \p type that the closure's function takes as \p paramInfo, which is true
+/// unless the capture is trivial or inout.
+static bool isCaptureOwnedByEscapingClosure(SILType type,
+                                            SILParameterInfo paramInfo,
+                                            const SILFunction &function) {
+  // An inout capture isn't destroyed.
+  if (SILArgumentConvention(paramInfo.getConvention()).isInoutConvention())
     return false;
-
-  // If we have a trivial type, we do not need to put in any extra releases.
-  if (arg->getType().isTrivial(F))
-    return false;
-
-  // We handle all other cases.
-  return true;
+  return !type.isTrivial(function);
 }
 
 void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
-                                 SILValue operand, InstModCallbacks callbacks) {
+                                 SILValue operand, InstModCallbacks callbacks,
+                                 IsDeadEnd_t isDeadEnd) {
   // If we have an address, we insert a destroy_addr and return. Any live range
   // issues must have been dealt with by our caller.
   if (operand->getType().isAddress()) {
@@ -937,7 +933,8 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
 
   // If we have qualified ownership, we should just emit a destroy value.
   if (builder.getFunction().hasOwnership()) {
-    callbacks.createdNewInst(builder.createDestroyValue(loc, operand));
+    callbacks.createdNewInst(
+        builder.createDestroyValue(loc, operand, isDeadEnd));
     return;
   }
 
@@ -985,12 +982,13 @@ void swift::emitDestroyOperation(SILBuilder &builder, SILLocation loc,
 void swift::releasePartialApplyCapturedArg(SILBuilder &builder, SILLocation loc,
                                            SILValue arg,
                                            SILParameterInfo paramInfo,
-                                           InstModCallbacks callbacks) {
-  if (!shouldDestroyPartialApplyCapturedArg(arg, paramInfo,
-                                            builder.getFunction()))
+                                           InstModCallbacks callbacks,
+                                           IsDeadEnd_t isDeadEnd) {
+  if (!isCaptureOwnedByEscapingClosure(arg->getType(), paramInfo,
+                                       builder.getFunction()))
     return;
 
-  emitDestroyOperation(builder, loc, arg, callbacks);
+  emitDestroyOperation(builder, loc, arg, callbacks, isDeadEnd);
 }
 
 /// Returns true if \p user is a user of an on-stack closure which can be
@@ -1003,6 +1001,27 @@ static bool isDeadOnStackClosureUser(SILInstruction *user) {
          // has been lowered from its function, e.g. when closure
          // specialization folds `apply(partial_apply())` into a direct call.
          isa<StrongReleaseInst>(user);
+}
+
+bool swift::isCaptureOwnedByOnStackClosure(Operand &argOp) {
+  auto *pai = dyn_cast<PartialApplyInst>(argOp.getUser());
+  if (!pai || !pai->isOnStack() || !pai->isNoncopyable())
+    return false;
+  ApplySite site(pai);
+  if (!site.isArgumentOperand(argOp))
+    return false;
+  if (site.hasContextOwnedAddressArgument(argOp))
+    return true;
+  SILValue arg = argOp.get();
+  SILFunction *function = pai->getFunction();
+  if (function->hasOwnership())
+    return argOp.isConsuming();
+
+  // Without ownership, follow IRGen: the context owns each nontrivial value
+  // that it captures, unless it borrows the value.
+  if (arg->getType().isAddress() || arg->getType().isTrivial(*function))
+    return false;
+  return !pai->contextBorrowsArgument(argOp);
 }
 
 static bool
@@ -1032,19 +1051,15 @@ void swift::getConsumedPartialApplyArgs(PartialApplyInst *pai,
                                         SmallVectorImpl<Operand *> &argOperands,
                                         bool includeTrivialAddrArgs) {
   ApplySite applySite(pai);
-  SILFunctionConventions calleeConv = applySite.getSubstCalleeConv();
-  unsigned firstCalleeArgIdx = applySite.getSubstCalleeArgIndexOfFirstAppliedArg();
-  auto argList = pai->getArgumentOperands();
   SILFunction *F = pai->getFunction();
 
-  for (unsigned i : indices(argList)) {
-    auto argConv = calleeConv.getSILArgumentConvention(firstCalleeArgIdx + i);
-    if (argConv.isInoutConvention())
-      continue;
-
-    Operand &argOp = argList[i];
+  for (Operand &argOp : pai->getArgumentOperands()) {
+    SILParameterInfo paramInfo = applySite.getParamInfoForOperand(argOp);
     SILType ty = argOp.get()->getType();
-    if (!ty.isTrivial(*F) || (includeTrivialAddrArgs && ty.isAddress()))
+    bool isInout =
+        SILArgumentConvention(paramInfo.getConvention()).isInoutConvention();
+    if (isCaptureOwnedByEscapingClosure(ty, paramInfo, *F) ||
+        (includeTrivialAddrArgs && ty.isAddress() && !isInout))
       argOperands.push_back(&argOp);
   }
 }
@@ -1131,6 +1146,53 @@ static bool keepArgsOfPartialApplyAlive(PartialApplyInst *pai,
   return true;
 }
 
+/// Returns true if each use of the on-stack closure \p value, which is the
+/// closure itself or a mark_dependence of it, is removed or dead.
+static bool areOnStackClosureUsesDeadOrRemoved(
+    SingleValueInstruction *value,
+    function_ref<bool(SILInstruction *)> isRemoved) {
+  for (auto *use : value->getUses()) {
+    auto *user = use->getUser();
+    if (isRemoved(user) || isDeadOnStackClosureUser(user))
+      continue;
+    // See deadMarkDependenceUser().
+    auto *mdi = dyn_cast<MarkDependenceInst>(user);
+    if (!mdi || use->getOperandNumber() != MarkDependenceInst::Dependent ||
+        !areOnStackClosureUsesDeadOrRemoved(mdi, isRemoved))
+      return false;
+  }
+  return true;
+}
+
+/// Returns true if each use of \p value, which is the closure or a value with
+/// transitive ownership of it, is removed or doesn't keep it alive.
+static bool
+areClosureUsesDeadOrRemoved(SingleValueInstruction *value,
+                            function_ref<bool(SILInstruction *)> isRemoved) {
+  // See collectDestroysRecursively().
+  for (auto *use : value->getUses()) {
+    auto *user = use->getUser();
+    if (isRemoved(user) || useDoesNotKeepValueAlive(user))
+      continue;
+    if (!useHasTransitiveOwnership(user) ||
+        !areClosureUsesDeadOrRemoved(cast<SingleValueInstruction>(user),
+                                     isRemoved))
+      return false;
+  }
+  return true;
+}
+
+bool swift::canDeleteDeadClosure(
+    SingleValueInstruction *closure,
+    function_ref<bool(SILInstruction *)> isRemoved) {
+  auto *pa = dyn_cast<PartialApplyInst>(closure);
+  if (!pa && !isa<ThinToThickFunctionInst>(closure))
+    return false;
+  if (pa && pa->isOnStack())
+    return areOnStackClosureUsesDeadOrRemoved(pa, isRemoved);
+  return areClosureUsesDeadOrRemoved(closure, isRemoved);
+}
+
 bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
                                  InstModCallbacks callbacks,
                                  bool needKeepArgsAlive) {
@@ -1160,19 +1222,13 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
     // lifetime is managed outside of the closure and there's nothing to do
     // here.
 
-    // An at-most-once on-stack closure can also own (consume) its
+    // A noncopyable on-stack closure can also own (consume) its
     // captures, and is responsible for releasing them via its destructor.
     // Release such captures here to make up for that.
-    if (pa->hasCalledAtMostOnceSemantics()) {
-      SILBuilderContext builderCtxt(pa->getModule());
-      for (Operand &argOp : pa->getArgumentOperands()) {
-        if (!argOp.isConsuming() &&
-            !ApplySite(pa).hasContextOwnedAddressArgument(argOp))
-          continue;
-
-        SILBuilderWithScope builder(pa, builderCtxt);
-        emitDestroyOperation(builder, pa->getLoc(), argOp.get(), callbacks);
-      }
+    if (pa->isNoncopyable()) {
+      SILBuilderWithScope builder(pa);
+      emitDestroysOfCapturesOwnedByClosure(pa, builder, pa->getLoc(),
+                                           callbacks);
     }
 
     for (auto *inst : reverse(deleteInsts)) {
@@ -1237,6 +1293,197 @@ bool swift::tryDeleteDeadClosure(SingleValueInstruction *closure,
   salvageDebugInfo(closure);
   callbacks.deleteInst(closure);
   return true;
+}
+
+bool swift::isCaptureOwnedByClosure(Operand &argOp) {
+  auto *pai = dyn_cast<PartialApplyInst>(argOp.getUser());
+  if (!pai)
+    return false;
+  if (pai->isOnStack())
+    return isCaptureOwnedByOnStackClosure(argOp);
+  ApplySite site(pai);
+  return site.isArgumentOperand(argOp) &&
+         isCaptureOwnedByEscapingClosure(argOp.get()->getType(),
+                                         site.getParamInfoForOperand(argOp),
+                                         *pai->getFunction());
+}
+
+void swift::emitDestroysOfCapturesOwnedByClosure(PartialApplyInst *pai,
+                                                 SILBuilder &builder,
+                                                 SILLocation loc,
+                                                 InstModCallbacks callbacks,
+                                                 IsDeadEnd_t isDeadEnd) {
+  for (Operand &argOp : pai->getArgumentOperands()) {
+    // A capture that was transferred to a combined apply is undef.
+    if (isa<SILUndef>(argOp.get()) || !isCaptureOwnedByClosure(argOp))
+      continue;
+    // A dead end needs no destroy of a value in memory, and destroy_addr has
+    // no dead-end form, so it would run the value's deinit.
+    if (isDeadEnd && argOp.get()->getType().isAddress())
+      continue;
+    emitDestroyOperation(builder, loc, argOp.get(), callbacks, isDeadEnd);
+  }
+}
+
+/// Returns true if \p value, which is a closure or a value that forwards it,
+/// is forwarded to a `move_value [lexical]`.
+static bool hasLexicalMove(SingleValueInstruction *value) {
+  for (Operand *use : value->getUses()) {
+    auto *user = use->getUser();
+    if (auto *mvi = dyn_cast<MoveValueInst>(user)) {
+      if (mvi->isLexical() || hasLexicalMove(mvi))
+        return true;
+    } else if (isa<ConvertFunctionInst>(user) ||
+               (isa<MarkDependenceInst>(user) &&
+                use->getOperandNumber() == MarkDependenceInst::Dependent)) {
+      if (hasLexicalMove(cast<SingleValueInstruction>(user)))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool swift::isLexicalPartialApply(PartialApplyInst *pai) {
+  return hasLexicalMove(pai);
+}
+
+bool swift::isClosureConsumedByCall(PartialApplyInst *pai) {
+  return pai->isCallConsuming() && pai->getFunctionType()->isCalleeConsumed();
+}
+
+/// Collects the uses of \p value, which is the closure or a value that forwards
+/// it, other than the calls in \p calls and debug uses. Each use is collected
+/// after the uses of its result. See canReplaceCallsOfConsumedClosure().
+static bool
+collectUsesOfConsumedClosure(SingleValueInstruction *value,
+                             const SmallPtrSetImpl<SILInstruction *> &calls,
+                             bool allowDestroys,
+                             SmallVectorImpl<SILInstruction *> &closureUses) {
+  for (Operand *use : value->getUses()) {
+    auto *user = use->getUser();
+    if (calls.contains(user)) {
+      if (use != FullApplySite(user).getCalleeOperand())
+        return false;
+      continue;
+    }
+    // Debug uses are salvaged rather than deleted.
+    if (isa<DebugValueInst>(user))
+      continue;
+    if (auto *dvi = dyn_cast<DestroyValueInst>(user)) {
+      if (!allowDestroys && !dvi->isDeadEnd())
+        return false;
+    } else if (isa<StrongReleaseInst>(user) || isa<ReleaseValueInst>(user)) {
+      if (!allowDestroys)
+        return false;
+    } else if (isa<MoveValueInst>(user) || isa<ConvertFunctionInst>(user) ||
+               (isa<MarkDependenceInst>(user) &&
+                use->getOperandNumber() == MarkDependenceInst::Dependent)) {
+      if (!collectUsesOfConsumedClosure(cast<SingleValueInstruction>(user),
+                                        calls, allowDestroys, closureUses))
+        return false;
+    } else if (!isa<DeallocStackInst>(user)) {
+      return false;
+    }
+    closureUses.push_back(user);
+  }
+  return true;
+}
+
+bool swift::canReplaceCallsOfConsumedClosure(
+    PartialApplyInst *pai, ArrayRef<FullApplySite> calls,
+    SmallVectorImpl<SILInstruction *> &closureUses) {
+  DEBUG_ASSERT(isClosureConsumedByCall(pai));
+  ApplySite site(pai);
+  SILFunction *function = pai->getFunction();
+  for (Operand &argOp : pai->getArgumentOperands()) {
+    SILValue arg = argOp.get();
+    // A replaced call could be outside the store_borrow's scope.
+    if (isa<StoreBorrowInst>(arg))
+      return false;
+    // An escaping closure captures the value in memory when it's formed, and
+    // the memory may be changed or deallocated before a replaced call.
+    if (!pai->isOnStack() && arg->getType().isAddress())
+      return false;
+    // A replaced call that consumes a capture the context doesn't own would
+    // need a copy of it.
+    if (!arg->getType().isTrivial(*function) &&
+        site.getParamInfoForOperand(argOp).isConsumedInCallee() &&
+        !isCaptureOwnedByClosure(argOp))
+      return false;
+  }
+
+  SmallPtrSet<SILInstruction *, 4> callInsts;
+  for (FullApplySite call : calls)
+    callInsts.insert(call.getInstruction());
+  bool allowDestroys = !pai->getFunctionType()->isNondeinitable();
+  return collectUsesOfConsumedClosure(pai, callInsts, allowDestroys,
+                                      closureUses);
+}
+
+bool swift::canCopyCapturesOfConsumedClosure(PartialApplyInst *pai) {
+  DEBUG_ASSERT(isClosureConsumedByCall(pai));
+  if (pai->getFunctionType()->isNondeinitable())
+    return false;
+  return llvm::none_of(pai->getArgumentOperands(), [](Operand &argOp) {
+    return argOp.get()->getType().isMoveOnly() &&
+           isCaptureOwnedByClosure(argOp);
+  });
+}
+
+void swift::makeCapturesOwnedByClosureLexical(PartialApplyInst *pai,
+                                              InstModCallbacks callbacks) {
+  if (!pai->getFunction()->hasOwnership() || !isLexicalPartialApply(pai))
+    return;
+  auto loc = RegularLocation::getAutoGeneratedLocation();
+  for (Operand &argOp : pai->getArgumentOperands()) {
+    SILValue arg = argOp.get();
+    if (!arg->getType().isObject() ||
+        arg->getOwnershipKind() != OwnershipKind::Owned || arg->isLexical() ||
+        !isCaptureOwnedByClosure(argOp))
+      continue;
+    auto *mvi = SILBuilderWithScope(pai).createMoveValue(loc, arg, IsLexical);
+    callbacks.createdNewInst(mvi);
+    argOp.set(mvi);
+  }
+}
+
+void swift::destroyUnconsumedCapturesAfterCall(PartialApplyInst *pai,
+                                               FullApplySite call,
+                                               InstModCallbacks callbacks) {
+  ApplySite site(pai);
+  auto loc = RegularLocation::getAutoGeneratedLocation();
+  call.insertAfterApplication([&](SILBuilder &builder) {
+    for (Operand &argOp : pai->getArgumentOperands()) {
+      if (isa<SILUndef>(argOp.get()) || !isCaptureOwnedByClosure(argOp) ||
+          site.getParamInfoForOperand(argOp).isConsumedInCallee())
+        continue;
+      emitDestroyOperation(builder, loc, argOp.get(), callbacks);
+    }
+  });
+}
+
+static void killDebugUses(SILInstruction *inst);
+
+void swift::deleteClosureOfReplacedCalls(PartialApplyInst *pai,
+                                         ArrayRef<SILInstruction *> closureUses,
+                                         InstModCallbacks callbacks) {
+  for (auto *user : closureUses) {
+    if (isa<DestroyValueInst>(user) || isa<StrongReleaseInst>(user) ||
+        isa<ReleaseValueInst>(user)) {
+      auto isDeadEnd = IsntDeadEnd;
+      if (auto *dvi = dyn_cast<DestroyValueInst>(user))
+        isDeadEnd = dvi->isDeadEnd();
+      SILBuilderWithScope builder(user);
+      emitDestroysOfCapturesOwnedByClosure(pai, builder, user->getLoc(),
+                                           callbacks, isDeadEnd);
+    }
+    // A conversion of the closure can't be salvaged, because the closure is
+    // deleted too.
+    killDebugUses(user);
+    callbacks.deleteInst(user);
+  }
+  killDebugUses(pai);
+  callbacks.deleteInst(pai);
 }
 
 bool swift::simplifyUsers(SingleValueInstruction *inst) {
@@ -1534,7 +1781,7 @@ swift::findLocalApplySites(FunctionRefBaseInst *fri) {
 void swift::insertDestroyOfCapturedArguments(
     PartialApplyInst *pai, SILBuilder &builder,
     llvm::function_ref<SILValue(SILValue)> getValueToDestroy,
-    SILLocation origLoc) {
+    SILLocation origLoc, IsDeadEnd_t isDeadEnd) {
   assert(pai->isOnStack());
 
   ApplySite site(pai);
@@ -1549,7 +1796,8 @@ void swift::insertDestroyOfCapturedArguments(
                  OwnershipKind::Owned)));
 
     auto paramInfo = site.getParamInfoForOperand(arg);
-    releasePartialApplyCapturedArg(builder, loc, argValue, paramInfo);
+    releasePartialApplyCapturedArg(builder, loc, argValue, paramInfo,
+                                   InstModCallbacks(), isDeadEnd);
   }
 }
 
@@ -1563,7 +1811,8 @@ void swift::insertDeallocOfCapturedArguments(
   ApplySite site(pai);
   for (auto &arg : pai->getArgumentOperands()) {
     auto paramInfo = site.getParamInfoForOperand(arg);
-    if (!paramInfo.isIndirectInGuaranteed())
+    if (!paramInfo.isIndirectInGuaranteed() ||
+        !site.getSubstCalleeConv().isSILIndirect(paramInfo))
       continue;
 
     SILValue argValue = getAddressToDealloc(arg.get());
@@ -2190,16 +2439,16 @@ static void transferStoreDebugValue(DebugVarCarryingInst DefiningInst,
   if (srcDVI && srcDVI->getAllOperands().size() > 1)
     return;
 
-  // Note: The instruction should logically be in the SI's scope.
-  // However, LLVM does not support variables and stores in different scopes,
-  // so we use the variable's scope.
-  auto *newDVI = SILBuilder(SI, DefiningInst->getDebugScope())
+  auto *newDVI = SILBuilderWithScope(SI)
       .createDebugValue(SI->getLoc(), original, *VarInfo);
 
   if (srcDVI)
     newDVI->cloneReconstructionBlockFrom(srcDVI);
 
-  newDVI->stripDeref(0);
+  // For a store or store_borrow, the load must be removed.
+  // A copy_addr has an address on both sides, so no rewrite is necessary.
+  if (!isa<CopyAddrInst>(SI))
+    newDVI->stripDeref(0);
 }
 
 void swift::salvageStoreDebugInfo(SILInstruction *SI,
@@ -2249,7 +2498,7 @@ static void salvagePackElementSetDebugInfo(PackElementSetInst *PESI) {
     }
     tupleType = swift::TupleType::get(tupleElements, packType->getASTContext());
 
-    silType = PESI->getFunction()->getLoweredType(tupleType);
+    silType = PESI->getFunction()->getLoweredType(tupleType).getObjectType();
   }
 
   for (Operand *U : getDebugUses(API)) {
@@ -2266,9 +2515,68 @@ static void salvagePackElementSetDebugInfo(PackElementSetInst *PESI) {
           tupleType, SPII->getComponentIndex());
       VarInfo.DIExpr.append(FragDIExpr);
     }
-    SILBuilder(PESI, DbgInst->getDebugScope())
-        .createDebugValue(DbgInst->getLoc(), PESI->getValue(), VarInfo);
+    SILBuilderWithScope(PESI)
+        .createDebugValue(PESI->getLoc(), PESI->getValue(), VarInfo);
   }
+}
+
+/// Build the value of the empty type \p type. This can be an empty struct,
+/// tuple, or inline array, or any combination of those.
+static SILValue createEmptyValue(SILBuilder &builder, SILLocation loc,
+                                 SILType type) {
+  SILFunction &f = builder.getFunction();
+  SmallVector<SILValue, 4> elements;
+  if (auto tupleTy = type.getAs<TupleType>()) {
+    for (unsigned idx : indices(tupleTy->getElements()))
+      elements.push_back(
+          createEmptyValue(builder, loc, type.getTupleElementType(idx)));
+    return builder.createTuple(loc, type, elements);
+  }
+  if (StructDecl *structDecl = type.getStructDecl()) {
+    for (VarDecl *field : structDecl->getStoredProperties())
+      elements.push_back(
+          createEmptyValue(builder, loc, type.getFieldType(field, &f)));
+    return builder.createStruct(loc, type, elements);
+  }
+  // Fallback for zero-length InlineArrays.
+  return builder.createZeroInitValue(loc, type);
+}
+
+/// Replaces the loads of the address-category operand \p operandIdx of
+/// \p debugValue by a constant empty value, and kills its other uses.
+static void replaceOperandWithEmptyValue(DebugValueInst *debugValue,
+                                  unsigned operandIdx) {
+  SILBasicBlock *debugBB = debugValue->getOrCreateDebugReconstructionBlock();
+  SILArgument *argument = debugBB->getArgument(operandIdx);
+  for (Operand *use : llvm::make_early_inc_range(argument->getUses())) {
+    auto *load = dyn_cast<LoadInst>(use->getUser());
+    if (!load)
+      continue;
+    SILBuilder builder(load);
+    load->replaceAllUsesWith(
+        createEmptyValue(builder, load->getLoc(), load->getType()));
+    load->eraseFromParent();
+  }
+  debugValue->killOperand(operandIdx);
+  // Remove the dead operand.
+  addOperandsToDebugValue(debugValue, {});
+}
+
+/// Salvage an `alloc_stack` if its content is empty and can be reconstructed.
+static void salvageEmptyAllocStack(AllocStackInst *asi) {
+  SILFunction &f = *asi->getFunction();
+  SILType type = asi->getElementType();
+  if (type.hasLocalArchetype() || type.isMoveOnly() || !type.isEmpty(f))
+    return;
+
+  // Give the variable of the allocation a debug use, rewritten below.
+  if (auto varInfo = asi->getVarInfo())
+    SILBuilder(asi, asi->getDebugScope())
+      .createDebugValue(asi->getLoc(), asi, *varInfo);
+
+  while (Operand *use = getAnyDebugUse(asi))
+    replaceOperandWithEmptyValue(cast<DebugValueInst>(use->getUser()),
+                                 use->getOperandNumber());
 }
 
 // TODO: this currently fails to notify the pass with notifyNewInstruction.
@@ -2283,6 +2591,9 @@ void swift::salvageDebugInfo(SILInstruction *I) {
   // Stores to an allocation are salvaged: debug values are cloned at each
   // store. The debug values on the allocation itself are deleted rather than
   // killed, as the clones describe the variable now.
+  // Empty alloc_stacks have no stores and need to be salvaged.
+  if (auto *asi = dyn_cast<AllocStackInst>(I))
+    salvageEmptyAllocStack(asi);
   if (isa<AllocStackInst>(I) || isa<AllocPackInst>(I))
     return deleteAllDebugUses(I, /*salvage=*/false);
 
@@ -2981,4 +3292,45 @@ bool swift::shouldRemoveCondFail(StringRef withMessage, StringRef functionName) 
 
   // Check whether the cond_fail's message was listed in the config file.
   return CondFailsToRemove.find(withMessage.str()) != CondFailsToRemove.end();
+}
+
+//===----------------------------------------------------------------------===//
+//                              Swift Bridging
+//===----------------------------------------------------------------------===//
+
+static BridgedOptimizerUtilities::UpdateFunctionFn
+    simplifyDebugReconstructionBlocksFunction;
+static BridgedOptimizerUtilities::UpdateInstructionFn
+    simplifyDebugReconstructionBlockFunction;
+
+void BridgedOptimizerUtilities::registerDebugReconstructionSimplification(
+    UpdateFunctionFn simplifyDebugReconstructionBlocksFn,
+    UpdateInstructionFn simplifyDebugReconstructionBlockFn) {
+  simplifyDebugReconstructionBlocksFunction =
+      simplifyDebugReconstructionBlocksFn;
+  simplifyDebugReconstructionBlockFunction = simplifyDebugReconstructionBlockFn;
+}
+
+// Both run on an invocation of their own, so that the change notifications are
+// dropped with it: debug reconstruction blocks are not part of the function,
+// so nothing an analysis knows about changes. This also keeps the erased
+// instructions out of the worklist of a pass which may be running.
+
+void swift::simplifyDebugReconstructionBlocks(SILPassManager *pm,
+                                              SILFunction *f) {
+  if (!simplifyDebugReconstructionBlocksFunction)
+    return;
+  SwiftPassInvocation invocation(pm, /*transform=*/nullptr, f);
+  simplifyDebugReconstructionBlocksFunction({&invocation}, {f});
+}
+
+DebugValueInst *
+swift::simplifyDebugReconstructionBlock(SILPassManager *pm,
+                                        DebugValueInst *dvi) {
+  if (!simplifyDebugReconstructionBlockFunction)
+    return dvi;
+  SwiftPassInvocation invocation(pm, /*transform=*/nullptr, dvi->getFunction());
+  return simplifyDebugReconstructionBlockFunction({&invocation},
+                                                  {dvi->asSILNode()})
+      .getAs<DebugValueInst>();
 }

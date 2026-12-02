@@ -192,6 +192,14 @@ public:
   /// Whether to print function definitions.
   bool FunctionDefinitions = false;
 
+  /// Whether to print the 'unsafe' of implicit 'unsafe' expressions.
+  ///
+  /// This compensates for codegen that defensively wraps with UnsafeExpr, so
+  /// that 'unsafe' isn't printed into files that don't check strict memory
+  /// safety. Avoid introducing more uses of this; we need to compute where
+  /// UnsafeExpr is actually needed.
+  bool PrintImplicitUnsafe = true;
+
   /// Whether to print expressions.
   bool PrintExprs = false;
   
@@ -203,6 +211,10 @@ public:
 
   /// Use \c let for a read-only computed property.
   bool InferPropertyIntroducerFromAccessors = false;
+
+  /// Print pattern bindings with the introducer they were declared with,
+  /// instead of inferring \c let or \c var from whether they are settable.
+  bool PrintPatternBindingIntroducerAsWritten = false;
 
   /// Whether to print *any* accessors on subscript.
   bool PrintSubscriptAccessors = true;
@@ -340,10 +352,6 @@ public:
   /// Use the original module name to qualify a symbol.
   bool UseOriginallyDefinedInModuleNames = false;
 
-  /// Add a `@_silgen_name` attribute to each function that
-  /// is compatible with one that specifies its mangled name.
-  bool PrintSyntheticSILGenName = false;
-
   /// Print Swift.Array and Swift.Optional with sugared syntax
   /// ([] and ?), even if there are no sugar type nodes.
   bool SynthesizeSugarOnTypes = false;
@@ -383,7 +391,13 @@ public:
   /// if SkipImplicit or SkipUnavailable is set.
   bool AlwaysPrintNonSendableExtensions = true;
 
+  /// Whether to print imported declarations with the \c swift_private
+  /// clang attribute.
   bool SkipSwiftPrivateClangDecls = false;
+
+  /// Whether to print only the visible projection of imported declarations
+  /// which use C arrays.
+  bool SkipHiddenCArrayProjections = true;
 
   /// Whether to skip underscored declarations from system modules.
   bool SkipPrivateSystemDecls = false;
@@ -461,6 +475,10 @@ public:
   /// Suppress the argument of @unsafe(always) and emit @unsafe instead.
   bool SuppressUnsafeAlways = false;
 
+  /// Suppress the kind in `@_semantics("availability.osversion(<kind>)")` and
+  /// emit `@_semantics("availability.osversion")` instead.
+  bool SuppressOSVersionQueryKind = false;
+
   /// Suppress printing of ~Sendable in inheritance and requirement lists.
   bool SuppressTildeSendable = false;
 
@@ -470,6 +488,10 @@ public:
   /// Suppress printing of Deinitable and ~Deinitable in the inheritance
   /// clauses of protocols.
   bool SuppressDeinitableProtocol = false;
+
+  /// Print the stdlib's CChar32 typealias with its old underlying type,
+  /// Unicode.Scalar.
+  bool SuppressCChar32IsUInt32 = false;
 
   /// Whether to print the \c{/*not inherited*/} comment on factory initializers.
   bool PrintFactoryInitializerComment = true;
@@ -503,6 +525,10 @@ public:
 
   /// Suppress 'isolated' and '#isolation' on isolated parameters with optional type.
   bool SuppressOptionalIsolatedParams = false;
+
+  /// Suppress 'consuming' on parameters whose function type implies it, as one
+  /// with at-most-once semantics does.
+  bool SuppressImpliedConsumingParams = false;
 
   /// Suppress printing of '~Proto' for suppressible, non-invertible protocols.
   bool SuppressConformanceSuppression = false;
@@ -779,6 +805,7 @@ public:
     PrintOptions result;
     result.PrintExplicitPackTypes = false;
     result.PrintHomogeneousTuplesCompactly = true;
+    result.SuppressImpliedConsumingParams = true;
     return result;
   }
 

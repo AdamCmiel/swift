@@ -239,7 +239,7 @@ public:
 
   /// Apply a debug location override. If loc is None, the current override is
   /// removed. Otherwise, newly created debug locations use the given location.
-  /// Note: the override location does not apply to debug_value[_addr].
+  /// Note: the override location does not apply to debug variables.
   void applyDebugLocOverride(std::optional<SILLocation> loc) {
     CurDebugLocOverride = loc;
   }
@@ -535,6 +535,9 @@ public:
     ASSERT((skipVarDeclAssert ||
             !dyn_cast_or_null<VarDecl>(Loc.getAsASTNode<Decl>()) || Var) &&
            "location is a VarDecl, but SILDebugVariable is empty");
+    // Don't apply location overrides on variables.
+    if (Var && !Var->Loc)
+      Var->Loc = Loc.strippedForDebugVariable();
     return insert(AllocBoxInst::create(
         getSILDebugLocation(Loc, true), BoxType, *F,
         substituteAnonymousArgs(Name, Var, Loc), hasDynamicLifetime, reflection,
@@ -869,11 +872,11 @@ public:
     lowering.emitLoweredStore(*this, Loc, Value, Addr, Qual, ExpansionKind);
   }
 
-  LoadBorrowInst *createLoadBorrow(SILLocation Loc, SILValue LV) {
+  LoadBorrowInst *createLoadBorrow(SILLocation Loc, SILValue LV, SILValue valueHint = SILValue()) {
     ASSERT(isLoadableOrOpaque(LV->getType()) &&
            !LV->getType().isTrivial(getFunction()));
     return insert(new (getModule())
-                      LoadBorrowInst(getSILDebugLocation(Loc), LV));
+                      LoadBorrowInst(getSILDebugLocation(Loc), LV, valueHint));
   }
 
   BeginBorrowInst *createBeginBorrow(
@@ -1099,11 +1102,11 @@ public:
   DebugValueInst *createDebugValue(
       SILLocation Loc, SILValue src, SILDebugVariable Var,
       UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool trace = false, bool overrideLoc = true);
+      bool trace = false);
   DebugValueInst *createDebugValue(
       SILLocation Loc, ArrayRef<SILValue> operands, SILDebugVariable Var,
       UsesMoveableValueDebugInfo_t wasMoved = DoesNotUseMoveableValueDebugInfo,
-      bool trace = false, bool overrideLoc = true);
+      bool trace = false);
 
   /// Create a debug_value for an undef empty tuple. Used when the type of the
   /// variable cannot be represented.
@@ -1590,6 +1593,11 @@ public:
         getSILDebugLocation(loc), src));
   }
 
+  ValueToAddressInst *createValueToAddress(SILLocation loc, SILValue src) {
+    return insert(new (getModule())
+                      ValueToAddressInst(getSILDebugLocation(loc), src));
+  }
+
   MoveOnlyWrapperToCopyableValueInst *
   createOwnedMoveOnlyWrapperToCopyableValue(SILLocation loc, SILValue src) {
     return insert(new (getModule()) MoveOnlyWrapperToCopyableValueInst(
@@ -1609,6 +1617,13 @@ public:
                                                    SILValue Operand) {
     return insert(new (getModule()) UncheckedOwnershipInst(
         getSILDebugLocation(Loc), Operand, Operand->getOwnershipKind()));
+  }
+
+  UncheckedOwnershipInst *createUncheckedOwnership(SILLocation Loc,
+                                  SILValue Operand,
+                                  ValueOwnershipKind forwardingOwnershipKind) {
+    return insert(new (getModule()) UncheckedOwnershipInst(
+        getSILDebugLocation(Loc), Operand, forwardingOwnershipKind));
   }
 
   UnconditionalCheckedCastInst *
@@ -2610,9 +2625,13 @@ public:
     return insert(new (getModule())
                     DeallocStackRefInst(getSILDebugLocation(Loc), operand));
   }
-  DeallocRefInst *createDeallocRef(SILLocation Loc, SILValue operand) {
-    return insert(new (getModule()) DeallocRefInst(
-        getSILDebugLocation(Loc), operand));
+  DeallocRefInst *
+  createDeallocRef(SILLocation Loc, SILValue operand,
+                   ArrayRef<SILType> ElementTypes = {},
+                   ArrayRef<SILValue> ElementCountOperands = {}) {
+    return insert(DeallocRefInst::create(getSILDebugLocation(Loc),
+                                         getFunction(), operand, ElementTypes,
+                                         ElementCountOperands));
   }
   DeallocPartialRefInst *createDeallocPartialRef(SILLocation Loc,
                                                  SILValue operand,
@@ -3450,6 +3469,10 @@ private:
 /// SIL instructions.
 class SILBuilderWithScope : public SILBuilder {
   void inheritScopeFrom(SILInstruction *I) {
+    // Instructions in a debug reconstruction block are scaffolding for a DWARF
+    // expression rather than real code, so they carry no debug scope.
+    if (I->getParent() && I->getParent()->isDebugReconstructionBlock())
+      return;
     ASSERT(I->getDebugScope() && "instruction has no debug scope");
     SILBasicBlock::iterator II(*I);
     auto End = I->getParent()->end();

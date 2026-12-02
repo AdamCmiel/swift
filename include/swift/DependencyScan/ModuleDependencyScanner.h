@@ -77,22 +77,15 @@ private:
           std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>>
           foundIncompatibleCandidates = std::nullopt);
 
-  /// Upon query failure, if incompatible binary module
-  /// candidates were found, emit a failure diagnostic
-  void diagnoseFailureOnOnlyIncompatibleCandidates(
+  /// Diagnose the incompatible binary Swift module candidates found while
+  /// querying \c moduleImport, depending on whether the query resolved
+  /// the module.
+  void diagnoseIncompatibleCandidates(
       const ScannerImportStatementInfo &moduleImport,
       const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
           &candidates,
-      const ModuleDependenciesCache &cache,
+      bool moduleResolved, const ModuleDependenciesCache &cache,
       std::optional<ModuleDependencyID> dependencyOf);
-
-  /// Emit warnings for each discovered binary Swift module
-  /// which was incompatible with the current compilation
-  /// when querying \c moduleName
-  void warnOnIncompatibleCandidates(
-      StringRef moduleName,
-      const std::vector<SwiftModuleScannerQueryResult::IncompatibleCandidate>
-          &candidates);
 
   /// If remark emission is enabled, increment the
   /// corresponding metric.
@@ -188,6 +181,9 @@ private:
       const llvm::DenseSet<clang::dependencies::ModuleID>
           &alreadySeenModules);
 
+  llvm::StringMap<std::string>
+  findClangModuleMapFiles(ArrayRef<StringRef> moduleNames);
+
   /// Query dependency information for header dependencies
   /// of a binary Swift module.
   ///
@@ -241,7 +237,7 @@ private:
   // An AST delegate for interface scanning.
   std::unique_ptr<InterfaceSubContextDelegateImpl> scanningASTDelegate;
   // The Clang scanner tool used by this worker.
-  clang::tooling::DependencyScanningTool clangScanningTool;
+  std::unique_ptr<clang::tooling::DependencyScanningTool> clangScanningTool;
   // Swift and Clang module loaders acting as scanners.
   std::unique_ptr<SwiftModuleScanner> swiftModuleScannerLoader;
 
@@ -318,6 +314,11 @@ public:
 
   /// How many filesystem lookups were performed by the scanner
   unsigned getNumLookups() { return NumLookups; }
+
+  /// Resolve the clang module map path for each module in \p moduleNames.
+  /// Names that are not found are omitted.
+  llvm::StringMap<std::string>
+  findClangModuleMapFiles(ArrayRef<StringRef> moduleNames);
 
   /// CAS Dependency Tracker.
   std::optional<SwiftDependencyTracker>

@@ -16,7 +16,9 @@
 #include "swift/Sema/CSBindings.h"
 #include "TypeChecker.h"
 #include "swift/AST/ExistentialLayout.h"
+#include "swift/AST/ExtInfo.h"
 #include "swift/AST/GenericEnvironment.h"
+#include "swift/AST/KnownProtocols.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Sema/ConstraintGraph.h"
 #include "swift/Sema/ConstraintSystem.h"
@@ -241,17 +243,11 @@ namespace {
 
 struct MergedBinding {
   SmallVector<Type, 3> types;
-  bool allTransitive = true;
   PointerUnion<Constraint *, ConstraintLocator *> bindingSource;
-  TypeVariableType *originator;
 
   void add(const PotentialBinding &binding) {
-    if (!binding.isTransitive())
-      allTransitive = false;
-
+    ASSERT(!binding.isTransitive());
     bindingSource = binding.BindingSource;
-    originator = binding.Originator;
-
     types.push_back(binding.BindingType);
   }
 };
@@ -311,9 +307,6 @@ void BindingSet::computeJoinsAndMeets() {
                           [](Type ty) -> bool {
                             return ty->lookThroughAllOptionalTypes()->isAnyExistentialType();
                           });
-
-    if (!supertypes.allTransitive)
-      supertypes.originator = nullptr;
 
     for (auto ty : supertypes.types) {
       if (!commonSupertype) {
@@ -377,7 +370,7 @@ void BindingSet::computeJoinsAndMeets() {
     newBindings.emplace_back(commonSupertype,
                              AllowedBindingKind::Supertypes,
                              supertypes.bindingSource,
-                             supertypes.originator);
+                             /*originator=*/nullptr);
     foundCommonSupertype = true;
   }
 
@@ -409,7 +402,7 @@ void BindingSet::computeJoinsAndMeets() {
       // Add an exact binding. It should always fail when attempted.
       newBindings.emplace_back(subtypes.types[0], AllowedBindingKind::Exact,
                                subtypes.bindingSource,
-                               subtypes.originator);
+                               /*originator=*/nullptr);
 
       // Drop all other bindings.
       std::swap(newBindings, Bindings);
@@ -444,7 +437,7 @@ void BindingSet::computeJoinsAndMeets() {
     newBindings.emplace_back(commonSubtype,
                              AllowedBindingKind::Subtypes,
                              subtypes.bindingSource,
-                             subtypes.originator);
+                             /*originator=*/nullptr);
     foundCommonSubtype = true;
   }
 
@@ -1038,6 +1031,7 @@ static AllowedBindingKind flipBindingKind(AllowedBindingKind kind) {
   case AllowedBindingKind::Fallback:
     return AllowedBindingKind::Fallback;
   }
+  llvm_unreachable("covered switch");
 }
 
 void BindingSet::inferTransitiveKeyPathBindingFrom(
@@ -2307,15 +2301,26 @@ void BindingSet::promoteBindings() {
   if (!considerSupertypes && !considerSubtypes)
     return;
 
+  auto conformsToAll = [&](const PotentialBinding &binding) {
+    return llvm::all_of(Protocols, [&](ProtocolDecl *proto) -> bool {
+      // The function type could be not yet fully resolved to determine
+      // whether it conforms to the given protocol or not.
+      if (auto *fnType = binding.BindingType->getAs<FunctionType>()) {
+        if (fnType->hasTypeDependencyFor(proto))
+          return false;
+      }
+
+      return !CS.lookupConformance(binding.BindingType, proto).isInvalid();
+    });
+  };
+
   for (const auto binding : Bindings) {
     switch (binding.Kind) {
     case AllowedBindingKind::Supertypes:
       if (considerSupertypes) {
         // FIXME: Also check if Optional<T> conforms to all protocols
         // and satisfies the subtype binding
-        if (llvm::all_of(Protocols, [&](ProtocolDecl *proto) -> bool {
-          return !CS.lookupConformance(binding.BindingType, proto).isInvalid();
-        })) {
+        if (conformsToAll(binding)) {
           if (beConservativeWithSuperclassBindings &&
               !isSupertypeEligibleForPromotionWhenHacksAreOn(binding.BindingType)) {
             LLVM_DEBUG(llvm::dbgs() << "Binding not eligible for promotion "
@@ -2333,9 +2338,7 @@ void BindingSet::promoteBindings() {
       if (considerSubtypes) {
         // FIXME: If T = Optional<U>, check if U conforms to all protocols
         // and satisfies the supertype binding
-        if (llvm::all_of(Protocols, [&](ProtocolDecl *proto) -> bool {
-          return !CS.lookupConformance(binding.BindingType, proto).isInvalid();
-        })) {
+        if (conformsToAll(binding)) {
           ++subtypeCount;
           promotedSubtype = binding;
         }
@@ -2940,6 +2943,7 @@ bool LiteralRequirement::isCoveredBy(AllowedBindingKind kind, Type type,
         return false;
       return canConvertTo(CS.CC, type, defaultType);
     }
+    llvm_unreachable("covered switch");
   }
 }
 
@@ -3708,7 +3712,7 @@ void PotentialBindings::infer(Constraint *constraint) {
   if (!Constraints.insert(constraint))
     return;
 
-  ++GenerationNumber;
+  GenerationNumber = CS.getNextBindingGenerationNumber();
 
   // Record the change, if there are active scopes.
   if (CS.solverState)
@@ -3767,7 +3771,7 @@ void PotentialBindings::infer(Constraint *constraint) {
   case ConstraintKind::BridgingConversion:
   case ConstraintKind::CheckedCast:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::KeyPath:
   case ConstraintKind::SyntacticElement:
@@ -3907,7 +3911,7 @@ void PotentialBindings::retract(Constraint *constraint) {
   if (!Constraints.remove(constraint))
     return;
 
-  ++GenerationNumber;
+  GenerationNumber = CS.getNextBindingGenerationNumber();
 
   // Record the change, if there are active scopes.
   if (CS.solverState)

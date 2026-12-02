@@ -23,10 +23,12 @@ swift_compiler_sources(Optimizer
   SimplifyConvertEscapeToNoEscape.swift
   SimplifyCopyBlock.swift
   SimplifyCopyValue.swift
+  SimplifyDebugReconstruction.swift
   SimplifyDebugStep.swift
   SimplifyDestroyValue.swift
   SimplifyDestructure.swift
   SimplifyDifferentiableFunction.swift
+  SimplifyDynamicPackIndex.swift
   SimplifyEndCOWMutationAddr.swift
   SimplifyEndLifetime.swift
   SimplifyExplicitCopy.swift
@@ -41,6 +43,7 @@ swift_compiler_sources(Optimizer
   SimplifyMarkDependence.swift
   SimplifyMoveValue.swift
   SimplifyOpenExistentialRef.swift
+  SimplifyPackLength.swift
   SimplifyPartialApply.swift
   SimplifyPhiArgument.swift
   SimplifyPointerToAddress.swift
@@ -60,6 +63,8 @@ swift_compiler_sources(Optimizer
   SimplifyTypeValue.swift
   SimplifyUncheckedAddrCast.swift
   SimplifyUncheckedEnumData.swift
+  SimplifyUncheckedOwnership.swift
   SimplifyUncheckedOwnershipConversion.swift
+  SimplifyUpcast.swift
   SimplifyValueToBridgeObject.swift
   SimplifyWitnessMethod.swift)

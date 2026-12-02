@@ -77,6 +77,7 @@
 #include "swift/Subsystems.h"
 #include "swift/SymbolGraphGen/SymbolGraphOptions.h"
 #include "clang/AST/Type.h"
+#include "llvm/ADT/APSInt.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/IntrusiveRefCntPtr.h"
 #include "llvm/ADT/STLExtras.h"
@@ -136,6 +137,7 @@ KnownProtocolKind swift::getKnownProtocolKind(InvertibleProtocolKind ip) {
     case InvertibleProtocolKind::Id: return KnownProtocolKind::Id;
 #include "swift/AST/KnownProtocols.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -163,6 +165,7 @@ KnownProtocolKind swift::getKnownProtocolKind(RepressibleProtocolKind ip) {
     return KnownProtocolKind::Id;
 #include "swift/AST/KnownProtocols.def"
   }
+  llvm_unreachable("covered switch");
 }
 
 void swift::simple_display(llvm::raw_ostream &out,
@@ -1620,8 +1623,7 @@ MacroDecl *ASTContext::getBuiltinDerivedConformanceMacroDecl(
     break;
   case BuiltinDerivedConformanceMacroKind::DeriveRawRepresentable:
     macro = makeMacro("_deriveRawRepresentable", "DeriveRawRepresentableMacro",
-                      {stringParam("", "infos"), stringParam("", "witness"),
-                       boolParam("", "isStrictMemorySafety")},
+                      {stringParam("", "infos"), stringParam("", "witness")},
                       MacroIntroducedDeclName::getArbitrary());
     break;
   case BuiltinDerivedConformanceMacroKind::NumKinds:
@@ -1988,7 +1990,8 @@ static ConcreteDeclRef getCGFloatOrDoubleInitDecl(
     auto *ctor = cast<ConstructorDecl>(candidate);
     auto fnType = ctor->getMethodInterfaceType()->castTo<FunctionType>();
     if (fnType->getNumParams() == 1 &&
-        fnType->getParams()[0] == AnyFunctionType::Param(fromType) &&
+        fnType->getParams()[0] ==
+            AnyFunctionType::Param::bodyAccess(fromType) &&
         fnType->getResult()->isEqual(toType)) {
       return ConcreteDeclRef(ctor);
     }
@@ -2666,22 +2669,27 @@ unsigned ASTContext::getNextMacroDiscriminator(
   return getImpl().NextMacroDiscriminator[key]++;
 }
 
+static const DeclContext *getContextForDiscriminator(const DeclContext *dc) {
+  // Autoclosures don't start a new sequence.
+  while (auto *ACE = dyn_cast<AutoClosureExpr>(dc))
+    dc = ACE->getParent();
+
+  // Top-level code declarations don't have their own discriminators.
+  if (auto *TLCD = dyn_cast<TopLevelCodeDecl>(dc))
+    dc = TLCD->getParentModule();
+
+  return dc;
+}
+
 /// Get the next discriminator within the given declaration context.
 unsigned ASTContext::getNextDiscriminator(const DeclContext *dc) {
-  // Top-level code declarations don't have their own discriminators.
-  if (auto tlcd = dyn_cast<TopLevelCodeDecl>(dc))
-    dc = tlcd->getParent();
-
-  return getImpl().NextDiscriminator[dc];
+  return getImpl().NextDiscriminator[getContextForDiscriminator(dc)];
 }
 
 /// Set the maximum assigned discriminator within the given declaration context.
 void ASTContext::setMaxAssignedDiscriminator(
     const DeclContext *dc, unsigned discriminator) {
-  // Top-level code declarations don't have their own discriminators.
-  if (auto tlcd = dyn_cast<TopLevelCodeDecl>(dc))
-    dc = tlcd->getParent();
-
+  dc = getContextForDiscriminator(dc);
   assert(discriminator >= getImpl().NextDiscriminator[dc]);
   getImpl().NextDiscriminator[dc] = discriminator;
 }
@@ -3005,6 +3013,7 @@ static bool isClangModuleVersion(const ModuleLoader::ModuleVersionInfo &info) {
   case ModuleLoader::ModuleVersionSourceKind::SwiftInterface:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 void ASTContext::addSucceededCanImportModule(
@@ -3900,6 +3909,7 @@ TypeAliasType::TypeAliasType(TypeAliasDecl *typealias, Type parent,
                              RecursiveTypeProperties properties)
     : SugarType(TypeKind::TypeAlias, underlying, properties),
       typealias(typealias) {
+  ASSERT(isValidParent(parent));
   // Record the parent (or absence of a parent).
   if (parent) {
     Bits.TypeAliasType.HasParent = true;
@@ -3982,6 +3992,23 @@ void TypeAliasType::Profile(
   for (auto arg : genericArgs)
     id.AddPointer(arg.getPointer());
   id.AddPointer(underlying.getPointer());
+}
+
+bool TypeAliasType::isValidParent(Type ty) {
+  // Top-level is always fine.
+  if (!ty)
+    return true;
+
+  // Typealiases on protocols should be desugared.
+  if (ty->isAnyExistentialType())
+    return false;
+
+  // Parents with unbound generics cannot be represented. We diagnose any cases
+  // where a parent generic parameter is used in the underlying type.
+  if (ty->hasUnboundGenericType())
+    return false;
+
+  return true;
 }
 
 LocatableType::LocatableType(SourceLoc loc, Type underlying,
@@ -4142,6 +4169,15 @@ IntegerType *IntegerType::get(StringRef value, bool isNegative,
 
   ctx.getImpl().IntegerTypes.insert(intType, insertToken);
   return intType;
+}
+
+IntegerType *IntegerType::get(const APSInt &value, const ASTContext &ctx) {
+  bool isNegative = value.isNegative();
+
+  SmallString<16> countBuf;
+  (isNegative ? -value : value).toStringUnsigned(countBuf);
+
+  return IntegerType::get(countBuf, isNegative, ctx);
 }
 
 HiddenType *HiddenType::get(const ASTContext &ctx, StringRef mangledName,
@@ -4541,12 +4577,12 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
   // Determine the type of the container.
   auto containerTy = dc->getDeclaredInterfaceType();
   if (!containerTy || containerTy->hasError())
-    return AnyFunctionType::Param(ErrorType::get(Ctx));
+    return AnyFunctionType::Param::bodyAccess(ErrorType::get(Ctx));
 
   // Determine the type of 'self' inside the container.
   auto selfTy = dc->getSelfInterfaceType();
   if (!selfTy || selfTy->hasError())
-    return AnyFunctionType::Param(ErrorType::get(Ctx));
+    return AnyFunctionType::Param::bodyAccess(ErrorType::get(Ctx));
 
   bool isStatic = false;
   SelfAccessKind selfAccess = SelfAccessKind::NonMutating;
@@ -4628,7 +4664,7 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
 
   // 'static' functions have 'self' of type metatype<T>.
   if (isStatic)
-    return AnyFunctionType::Param(MetatypeType::get(selfTy, Ctx));
+    return AnyFunctionType::Param::bodyAccess(MetatypeType::get(selfTy, Ctx));
 
   // `self` is isolated if typechecker says the function is isolated to it.
   bool isIsolated =
@@ -4657,7 +4693,7 @@ AnyFunctionType::Param swift::computeSelfParam(AbstractFunctionDecl *AFD,
     flags = flags.withAddressable(true);
   }
 
-  return AnyFunctionType::Param(selfTy, Identifier(), flags);
+  return AnyFunctionType::Param::bodyAccess(selfTy, Identifier(), flags);
 }
 
 void UnboundGenericType::Profile(llvm::FoldingSetNodeID &ID,
@@ -4789,31 +4825,30 @@ NominalType *NominalType::get(NominalTypeDecl *D,
     break;
 
   case DeclKind::Protocol:
-    assert(genericArgs.empty());
-    return ProtocolType::get(cast<ProtocolDecl>(D), parent, C);
+    ASSERT(genericArgs.empty());
+    return ProtocolType::get(cast<ProtocolDecl>(D), parent);
 
   case DeclKind::BuiltinTuple:
-    assert(genericArgs.empty());
-    return BuiltinTupleType::get(cast<BuiltinTupleDecl>(D), parent, C);
+    ABORT("should not end up here with BuiltinTuple");
 
   default:
-    llvm_unreachable("not a nominal type declaration");
+    ABORT("not a nominal type declaration");
   }
 
-#ifndef NDEBUG
-  {
-    auto genericParams = D->getGenericParams();
-    assert(genericArgs.empty() == (genericParams == nullptr) &&
-           "params and args must match in presence");
-    if (genericParams) {
-      assert(genericArgs.size() == genericParams->getParams().size() &&
-             "params and args must match in number");
+  if (CONDITIONAL_ASSERT_enabled()) {
+    {
+      auto genericParams = D->getGenericParams();
+      ASSERT(genericArgs.empty() == (genericParams == nullptr) &&
+             "params and args must match in presence");
+      if (genericParams) {
+        ASSERT(genericArgs.size() == genericParams->getParams().size() &&
+               "params and args must match in number");
+      }
     }
+    ASSERT((!parent || parent->is<NominalType>() ||
+            parent->is<UnboundGenericType>()) &&
+           "parent must be a nominal type");
   }
-  assert((!parent || parent->is<NominalType>() ||
-          parent->is<UnboundGenericType>()) &&
-         "parent must be a nominal type");
-#endif
 
   llvm::FoldingSetNodeID ID;
   NominalType::Profile(ID, D, parent, genericArgs, scopeArgs);
@@ -4823,6 +4858,9 @@ NominalType *NominalType::get(NominalTypeDecl *D,
   properties |= getRecursivePropertiesAsParent(parent);
   for (Type arg : genericArgs) {
     properties |= arg->getRecursiveProperties();
+  }
+  for (ScopeRef arg : scopeArgs) {
+    properties |= arg.getRecursiveProperties();
   }
 
   auto arena = getArena(properties);
@@ -5150,8 +5188,10 @@ static RecursiveTypeProperties getFunctionRecursiveProperties(
     Type thrownError,
     ArrayRef<ASTExtInfoBuilder::TypeDependency> typeDependencies) {
   RecursiveTypeProperties properties;
-  for (auto param : params)
+  for (auto param : params) {
     properties |= param.getPlainType()->getRecursiveProperties();
+    properties |= param.getAccessScope().getRecursiveProperties();
+  }
   for (auto yield : yields)
     properties |= yield.getType()->getRecursiveProperties();
   properties |= result->getRecursiveProperties();
@@ -5164,7 +5204,7 @@ static RecursiveTypeProperties getFunctionRecursiveProperties(
     properties |= RecursiveTypeProperties::SolverAllocated;
     properties |= RecursiveTypeProperties::HasTypeVariable;
   }
-  properties &= ~RecursiveTypeProperties::IsLValue;
+  properties -= RecursiveTypeProperties::IsLValue;
   return properties;
 }
 
@@ -5188,41 +5228,24 @@ static bool isAnyFunctionTypeCanonical(ArrayRef<AnyFunctionType::Param> params,
   return result->isCanonical();
 }
 
-// For now, generic function types cannot be dependent (in fact,
-// they erase dependence) or contain type variables, and they're
-// always materializable.
-// FIXME: This doesn't seem great, we should consider changing it to be opt-out
-// rather than opt-in.
 static RecursiveTypeProperties
 getGenericFunctionRecursiveProperties(ArrayRef<AnyFunctionType::Param> params,
                                       ArrayRef<AnyFunctionType::Yield> yields,
                                       Type result, Type globalActor,
                                       Type thrownError) {
-  static_assert(RecursiveTypeProperties::BitWidth == 20,
-                "revisit this if you add new recursive type properties");
-  RecursiveTypeProperties properties;
+  RecursiveTypeProperties properties =
+    getFunctionRecursiveProperties(params, yields, result, globalActor,
+                                   thrownError, /*dependencies*/ {});
 
+  ASSERT(!properties.hasTypeVariable());
+  ASSERT(!properties.isLValue());
+
+  // For now, assume that generic function types always bind any
+  // type parameters that appear within them.
   using Prop = RecursiveTypeProperties::Property;
-  auto mask = (unsigned)Prop::HasError | Prop::IsUnsafe | Prop::HasPlaceholder;
+  properties -= Prop::HasTypeParameter;
+  properties -= Prop::HasParameterPack;
 
-  auto unionBits = [&](Type ty) {
-    if (!ty)
-      return;
-    auto bits = ty->getRecursiveProperties().getBits();
-    properties |= Prop(bits & mask);
-  };
-
-  for (auto param : params)
-    unionBits(param.getPlainType());
-  for (auto yield : yields)
-    unionBits(yield.getType());
-
-  if (result->getRecursiveProperties().hasDynamicSelf())
-    properties |= RecursiveTypeProperties::HasDynamicSelf;
-
-  unionBits(result);
-  unionBits(globalActor);
-  unionBits(thrownError);
   return properties;
 }
 
@@ -5281,9 +5304,9 @@ bool AnyFunctionType::canComposeTuple(ArrayRef<Param> params) {
     return false;
 
   for (auto &param : params) {
-    // We generally cannot handle parameter flags, though we can carve out an
-    // exception for ownership flags such as __owned, which we can thunk, and
-    // flags that can freely dropped from a function type such as
+    // We generally cannot handle parameter flags or access scopes, though we
+    // can carve out an exception for ownership flags such as __owned, which we
+    // can thunk, and flags that can freely dropped from a function type such as
     // @_nonEphemeral. Note that @noDerivative can also be freely dropped, as
     // we've already ensured that the destination function is not
     // @differentiable.
@@ -5292,7 +5315,7 @@ bool AnyFunctionType::canComposeTuple(ArrayRef<Param> params) {
         param.isInOut() ? ParamSpecifier::InOut : ParamSpecifier::Default);
     flags = flags.withNonEphemeral(false)
                  .withNoDerivative(false);
-    if (!flags.isNone())
+    if (!flags.isNone() || !param.hasBodyAccess())
       return false;
   }
 
@@ -5347,9 +5370,7 @@ void AnyFunctionType::relabelParams(MutableArrayRef<Param> params,
   assert(params.size() == argList->size());
   for (auto i : indices(params)) {
     auto &param = params[i];
-    param = AnyFunctionType::Param(param.getPlainType(), argList->getLabel(i),
-                                   param.getParameterFlags(),
-                                   param.getInternalLabel());
+    param = param.withLabel(argList->getLabel(i));
   }
 }
 
@@ -5378,6 +5399,7 @@ static void profileParams(llvm::FoldingSetNodeID &ID,
     ID.AddPointer(param.getInternalLabel().get());
     ID.AddPointer(param.getPlainType().getPointer());
     ID.AddInteger(param.getParameterFlags().toRaw());
+    ID.AddInteger(param.getAccessScope().getOpaqueValue());
   }
 }
 
@@ -5454,15 +5476,18 @@ FunctionType *FunctionType::get(ArrayRef<AnyFunctionType::Param> params,
       info.has_value() ? !info->getLifetimeDependencies().empty() : false;
   auto numLifetimeDependencies =
       hasLifetimeDependenceInfo ? info->getLifetimeDependencies().size() : 0;
+  bool hasScopeSignature =
+      info.has_value() && !info->getScopeSignature().empty();
   size_t allocSize =
       totalSizeToAlloc<AnyFunctionType::Param, AnyFunctionType::Yield,
                        ClangTypeInfo, Type, uint8_t,
                        ASTExtInfoBuilder::TypeDependency, size_t,
-                       LifetimeDependenceInfo>(
+                       LifetimeDependenceInfo, ScopeSignature>(
           params.size(), yields.size(), hasClangInfo ? 1 : 0, numTypes,
           typeDependencies.empty() ? 0 : 1, typeDependencies.size(),
           hasLifetimeDependenceInfo ? 1 : 0,
-          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0);
+          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0,
+          hasScopeSignature ? 1 : 0);
 
   void *mem = ctx.Allocate(allocSize, alignof(FunctionType), arena);
 
@@ -5538,6 +5563,9 @@ FunctionType::FunctionType(ArrayRef<AnyFunctionType::Param> params,
                               lifetimeDependenceInfo.end(),
                               getTrailingObjects<LifetimeDependenceInfo>());
     }
+    auto scopeSignature = info->getScopeSignature();
+    if (!scopeSignature.empty())
+      *getTrailingObjects<ScopeSignature>() = scopeSignature;
   }
 }
 
@@ -5628,12 +5656,15 @@ GenericFunctionType *GenericFunctionType::get(GenericSignature sig,
   auto numLifetimeDependencies =
       hasLifetimeDependenceInfo ? info->getLifetimeDependencies().size() : 0;
 
+  bool hasScopeSignature =
+      info.has_value() && !info->getScopeSignature().empty();
   size_t allocSize =
       totalSizeToAlloc<AnyFunctionType::Param, AnyFunctionType::Yield, Type,
-                       size_t, LifetimeDependenceInfo>(
+                       size_t, LifetimeDependenceInfo, ScopeSignature>(
           params.size(), yields.size(), numTypes,
           hasLifetimeDependenceInfo ? 1 : 0,
-          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0);
+          hasLifetimeDependenceInfo ? numLifetimeDependencies : 0,
+          hasScopeSignature ? 1 : 0);
   void *mem = ctx.Allocate(allocSize, alignof(GenericFunctionType));
 
   auto properties = getGenericFunctionRecursiveProperties(
@@ -5675,6 +5706,9 @@ GenericFunctionType::GenericFunctionType(
                               lifetimeDependenceInfo.end(),
                               getTrailingObjects<LifetimeDependenceInfo>());
     }
+    auto scopeSignature = info->getScopeSignature();
+    if (!scopeSignature.empty())
+      *getTrailingObjects<ScopeSignature>() = scopeSignature;
   }
 }
 
@@ -5903,7 +5937,7 @@ SILFunctionType::SILFunctionType(
   }
 
   if (genericSig) {
-    assert(!genericSig->areAllParamsConcrete() &&
+    assert(genericSig->isEffectivelyGeneric() &&
            "If all generic parameters are concrete, SILFunctionType should "
            "not have a generic signature at all");
 
@@ -6095,8 +6129,6 @@ CanSILFunctionType SILFunctionType::get(
   void *mem = ctx.Allocate(bytes, alignof(SILFunctionType));
 
   RecursiveTypeProperties properties;
-  static_assert(RecursiveTypeProperties::BitWidth == 20,
-                "revisit this if you add new recursive type properties");
   for (auto &param : params)
     properties |= param.getInterfaceType()->getRecursiveProperties();
   for (auto &yield : yields)
@@ -6109,7 +6141,8 @@ CanSILFunctionType SILFunctionType::get(
   // FIXME: If we ever have first-class polymorphic values, we'll need to
   // revisit this.
   if (genericSig || patternSubs) {
-    properties.removeHasTypeParameter();
+    properties -= RecursiveTypeProperties::HasTypeParameter;
+    properties -= RecursiveTypeProperties::HasParameterPack;
   }
 
   auto outerSubs = genericSig ? invocationSubs : patternSubs;
@@ -6192,26 +6225,30 @@ OptionalType *OptionalType::get(Type base) {
   return entry = new (C, arena) OptionalType(C, base, properties);
 }
 
-ProtocolType *ProtocolType::get(ProtocolDecl *D, Type Parent,
-                                const ASTContext &C) {
+ProtocolType *ProtocolType::get(ProtocolDecl *D, Type Parent) {
   RecursiveTypeProperties properties;
   if (D->getExplicitSafety() == ExplicitSafety::Unsafe)
     properties |= RecursiveTypeProperties::IsUnsafe;
   properties |= getRecursivePropertiesAsParent(Parent);
   auto arena = getArena(properties);
 
+  auto &C = D->getASTContext();
+  bool isCanonical = !Parent || Parent->isCanonical();
+
   auto *&known = C.getImpl().getArena(arena).ProtocolTypes[{D, Parent}];
   if (!known) {
-    known = new (C, arena) ProtocolType(D, Parent, C, properties);
+    known = new (C, arena) ProtocolType(D, Parent,
+                                        isCanonical ? &C : nullptr,
+                                        properties);
   }
   return known;
 }
 
 ProtocolType::ProtocolType(ProtocolDecl *TheDecl, Type Parent,
-                           const ASTContext &Ctx,
+                           const ASTContext *Ctx,
                            RecursiveTypeProperties properties)
   : NominalType(TypeKind::Protocol, TheDecl, Parent, /*args*/ {},
-                &Ctx, properties) {}
+                Ctx, properties) {}
 
 Type ExistentialType::get(Type constraint) {
   auto &C = constraint->getASTContext();
@@ -6949,6 +6986,20 @@ ASTContext::getForeignRepresentationInfo(NominalTypeDecl *nominal,
       // or UInt to a C type.
       addTrivial(getIdentifier("Int"), stdlib);
       addTrivial(getIdentifier("UInt"), stdlib);
+
+      // Register Unicode.Scalar as foreign-representable on all platforms.
+      if (auto *unicodeEnum =
+              dyn_cast_or_null<EnumDecl>(findUnderlyingTypeInModule(
+                  *this, getIdentifier("Unicode"), stdlib))) {
+        for (auto *result :
+             unicodeEnum->lookupDirect(getIdentifier("Scalar"))) {
+          if (auto *scalarDecl = dyn_cast<StructDecl>(result)) {
+            getImpl().ForeignRepresentableCache.insert(
+                {scalarDecl, ForeignRepresentationInfo::forTrivial()});
+            break;
+          }
+        }
+      }
     }
 
     if (auto darwin = getLoadedModule(Id_Darwin)) {
@@ -7522,7 +7573,7 @@ SILLayout *SILLayout::get(ASTContext &C,
                           bool CapturesGenericEnvironment) {
   // The "captures generic environment" flag is meaningless if there are
   // no generic arguments to capture.
-  if (!Generics || Generics->areAllParamsConcrete()) {
+  if (!Generics.isEffectivelyGeneric()) {
     CapturesGenericEnvironment = false;
   }
 

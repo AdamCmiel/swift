@@ -610,6 +610,25 @@ std::string ASTMangler::mangleReabstractionThunkHelper(
   return finalize();
 }
 
+std::string ASTMangler::mangleConversionThunk(CanSILFunctionType ThunkType,
+                                              Type FromType, Type ToType,
+                                              ModuleDecl *Module) {
+  Mod = Module;
+  assert(ThunkType->getPatternSubstitutions().empty() && "not implemented");
+  GenericSignature GenSig = ThunkType->getInvocationGenericSignature();
+
+  beginMangling();
+  appendType(FromType, GenSig);
+  appendType(ToType, GenSig);
+
+  if (GenSig)
+    appendGenericSignature(GenSig);
+
+  appendOperator("TTv");
+
+  return finalize();
+}
+
 std::string ASTMangler::mangleObjCAsyncCompletionHandlerImpl(
     CanSILFunctionType BlockType, CanType ResultType, CanGenericSignature Sig,
     std::optional<bool> ErrorOnZero, bool checked) {
@@ -2166,7 +2185,7 @@ static bool forEachConditionalConformance(const ProtocolConformance *conformance
 
 /// Determine whether the given protocol conformance contains a retroactive
 /// protocol conformance anywhere in it.
-static bool containsRetroactiveConformance(
+bool ASTMangler::containsRetroactiveConformance(
                                       ProtocolConformanceRef conformanceRef) {
   if (!conformanceRef.isPack() && !conformanceRef.isConcrete())
     return false;
@@ -3489,32 +3508,6 @@ void ASTMangler::appendFunctionSignature(AnyFunctionType *fn,
   }
 }
 
-ParamSpecifier swift::getDefaultParamSpecifier(const ValueDecl *forDecl) {
-  // `consuming` is the default ownership for initializers and setters.
-  // Everything else defaults to borrowing.
-  if (!forDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  auto forFuncDecl = dyn_cast<AbstractFunctionDecl>(forDecl);
-  if (!forFuncDecl) {
-    return ParamSpecifier::Borrowing;
-  }
-  
-  if (isa<ConstructorDecl>(forFuncDecl)) {
-    return ParamSpecifier::Consuming;
-  } else if (auto accessor = dyn_cast<AccessorDecl>(forFuncDecl)) {
-    switch (accessor->getAccessorKind()) {
-    case AccessorKind::Modify:
-    case AccessorKind::Set:
-      return ParamSpecifier::Consuming;
-    default:
-      return ParamSpecifier::Borrowing;
-    }
-  }
-  
-  return ParamSpecifier::Borrowing;
-}
-
 static ParameterTypeFlags
 getParameterFlagsForMangling(ParameterTypeFlags flags,
                              ParamSpecifier defaultSpecifier,
@@ -3555,6 +3548,7 @@ getParameterFlagsForMangling(ParameterTypeFlags flags,
       return flags.withOwnershipSpecifier(ParamSpecifier::Default);
     return flags;
   }
+  llvm_unreachable("covered switch");
 }
 
 void ASTMangler::appendFunctionInputType(
@@ -4312,8 +4306,9 @@ CanType ASTMangler::getDeclTypeForMangling(
         isa<SubscriptDecl>(decl)) {
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       CanFunctionType::ExtInfo info;
-      return CanFunctionType::get({AnyFunctionType::Param(C.TheErrorType)},
-                                  /* yields */ {}, C.TheErrorType, info);
+      return CanFunctionType::get(
+          {AnyFunctionType::Param::bodyAccess(C.TheErrorType)},
+          /* yields */ {}, C.TheErrorType, info);
     }
     return C.TheErrorType;
   }
@@ -5197,6 +5192,7 @@ static StringRef getPrivateDiscriminatorIfNecessary(
     return getPrivateDiscriminatorIfNecessary(
         cast<Decl>(cast<MacroExpansionDecl>(expansion)));
   }
+  llvm_unreachable("covered switch");
 }
 
 void

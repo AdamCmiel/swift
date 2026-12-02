@@ -51,6 +51,13 @@ ERROR(emit_pcm_error,Fatal,
 ERROR(dump_pcm_error,Fatal,
    "failed to dump precompiled module '%0'", (StringRef))
 
+GROUPED_WARNING(cannot_enable_modern_imported_c_arrays, ClangDeclarationImport,
+                none,
+                "feature 'ModernImportedCArrays' disabled: module can run on "
+                "%0 %1, but 'InlineArray' is not available until version %2",
+                (AvailabilityDomain, /*target=*/AvailabilityRange,
+                 /*minimum=*/AvailabilityRange))
+
 GROUPED_WARNING(invalid_swift_name_method, ClangDeclarationImport, none,
   "too %select{few|many}0 parameters in swift_name attribute (expected %1; "
   "got %2)", (bool, unsigned, unsigned))
@@ -231,15 +238,22 @@ NOTE(cxx_unsafe_view_projection, none,
 
 NOTE(cxx_unsafe_field, none,
      "this type has an unsafe field%select{| '%1'}0", (bool, StringRef))
+// The template argument notes name the base class whose argument it is when
+// that is not the type being explained.
 NOTE(cxx_unsafe_template_argument, none,
-     "this type has an unsafe template argument%select{| '%1'}0",
-     (bool, StringRef))
+     "%select{this type|base %1}0 has an unsafe template argument %2",
+     (bool, const clang::NamedDecl *, const clang::Type *))
 NOTE(cxx_unsafe_explicit_annotation, none,
      "%select{this type is|'%1' is}0 annotated unsafe in C++",
      (bool, StringRef))
 NOTE(cxx_unsafe_indirect_view, none,
      "this is a non-'Escapable' view whose lifetime dependency Swift cannot "
      "track", ())
+NOTE(cxx_unsafe_nonescapable_template_argument, none,
+     "%select{this type|base %1}0 is a foreign reference type with "
+     "non-'Escapable' template argument %2, but Swift classes are always "
+     "escapable",
+     (bool, const clang::NamedDecl *, const clang::Type *))
 
 NOTE(cxx_unsafe_inferred_result_dependence, none,
      "this returns a non-'Escapable' value whose lifetime Swift had to infer; "
@@ -250,7 +264,7 @@ NOTE(cxx_unsafe_unannotated_nonescapable_param, none,
      "non-'Escapable' parameter '%1' has no lifetime annotation}0",
      (bool, StringRef))
 NOTE(cxx_unsafe_skipped_lifetime_escapable_result, none,
-     "this lifetime annotation is not enforced: the result is Escapable, so "
+     "this lifetime annotation is ignored: the result is Escapable, so "
      "Swift drops the dependency", ())
 // The annotation sits either on a parameter or on 'self', which has no
 // declaration to name.
@@ -274,6 +288,14 @@ NOTE(cxx_unsafe_skipped_lifetime_escapable_capture, none,
      "Swift cannot represent the lifetime annotation on "
      "%select{'self'|parameter '%1'}0, which is Escapable and imported by "
      "value", (bool, StringRef))
+NOTE(cxx_unsafe_skipped_lifetime_escapable_target, none,
+     "this lifetime annotation is ignored: "
+     "%select{'self'|parameter '%1'}0 is captured by "
+     "%select{'self'|parameter '%3'}2, which is Escapable, so Swift drops the "
+     "dependency", (bool, StringRef, bool, StringRef))
+NOTE(cxx_unsafe_skipped_lifetime_constructed_self, none,
+     "Swift cannot represent a parameter capturing 'self' in an initializer",
+     ())
 
 // Why a type's escapability could not be determined. Also emitted at the type,
 // which is why these do not name it either.
@@ -283,17 +305,22 @@ NOTE(cxx_unknown_escapability_conditional_argument, none,
      (bool, StringRef))
 NOTE(cxx_unknown_escapability_cannot_derive, none,
      "this type has unknown escapability: Swift cannot infer it from the type's "
-     "members; annotate the type with SWIFT_ESCAPABLE or SWIFT_NONESCAPABLE",
+     "members; annotate the type with SWIFT_SELF_CONTAINED or SWIFT_VIEW",
      ())
 NOTE(cxx_unknown_escapability_nonescapable_member, none,
      "this type has unknown escapability: %select{it holds a non-'Escapable' "
      "type|its member '%1' is non-'Escapable'}0, but it provides its own copy, "
      "move or destruction, so Swift cannot tell whether it is a view; annotate "
-     "it with SWIFT_ESCAPABLE or SWIFT_NONESCAPABLE", (bool, StringRef))
+     "it with SWIFT_SELF_CONTAINED or SWIFT_VIEW", (bool, StringRef))
 NOTE(cxx_unknown_escapability_pointer, none,
      "this type has unknown escapability: %select{it holds|its member '%1' is}0 "
      "a pointer or reference, and Swift cannot tell whether it owns what it "
      "points to", (bool, StringRef))
+NOTE(cxx_unknown_escapability_specialization_not_annotated, none,
+     "the primary template %0 is annotated with %1, but a specialization does "
+     "not inherit the annotations of the primary template; annotate the "
+     "specialization as well",
+     (const clang::NamedDecl *, StringRef))
 
 NOTE(at_to_subscript, none, "do you want to replace it with a call "
                             "to the subscript operator?",
@@ -375,9 +402,10 @@ ERROR(foreign_reference_types_retain_release_not_a_function_decl, none,
 ERROR(foreign_reference_types_retain_release_not_an_instance_function, none,
       "specified %select{retain|release}0 function '%1' is a static function; expected an instance function",
       (bool, StringRef))
-ERROR(foreign_reference_type_unreachable, none,
-      "foreign reference type '%0' has unreachable definition",
-      (StringRef))
+ERROR(unusable_foreign_type_use, none,
+      "type %0 cannot be used because it contains "
+      "%select{foreign reference type %1, whose definition is not reachable}2",
+      (Type, const ValueDecl *, unsigned))
 
 ERROR(nonescapable_foreign_reference_type, none,
       "%0 cannot be both a foreign reference type and non-'Escapable'; foreign "
@@ -389,6 +417,20 @@ GROUPED_WARNING(escapable_foreign_reference_type, ForeignReferenceType, none,
       "%0 has no effect on %1; foreign reference types are imported as Swift "
       "classes, which are always escapable",
       (StringRef, const clang::NamedDecl *))
+
+GROUPED_WARNING(noncopyable_foreign_reference_type, ForeignReferenceType, none,
+      "%0 has no effect on %1; foreign reference types are imported as Swift "
+      "classes, which are always copyable",
+      (StringRef, const clang::NamedDecl *))
+
+GROUPED_WARNING(returns_independent_value_has_no_effect,
+      ClangDeclarationImport, none,
+      "SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on %0; it "
+      "%select{returns 'Escapable' type|constructs 'Escapable' type|returns a "
+      "pointer to foreign reference type|returns a reference to foreign "
+      "reference type|returns}1 %2, which cannot depend on the lifetime of "
+      "anything",
+      (const clang::NamedDecl *, unsigned, const clang::Type *))
 
 GROUPED_WARNING(unannotated_cxx_func_returning_frt, ForeignReferenceType, none,
         "cannot infer ownership of foreign reference value returned by %0",
@@ -492,8 +534,9 @@ NOTE(bridged_pointer_type_not_found,none,
      (unsigned))
 
 NOTE(ptr_to_nonescapable,none,
-     "pointer to non-'Escapable' type %0 cannot be imported",
-     (const clang::Type*))
+     "%select{pointer|reference}1 to non-'Escapable' type %0 cannot be "
+     "imported",
+     (const clang::Type*, bool))
 
 NOTE(nonescapable_member_of_escapable, none,
      "'Escapable' record %1 cannot have non-'Escapable' %select{field|base}0 '%2'",

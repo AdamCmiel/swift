@@ -27,6 +27,7 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/Initializer.h"
 #include "swift/AST/PrettyStackTrace.h"
+#include "swift/AST/SILOptions.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/TypeCheckRequests.h"
 #include "swift/Basic/Assertions.h"
@@ -220,9 +221,8 @@ void constraints::performSyntacticDiagnosticsForTarget(
 Type TypeChecker::typeCheckExpression(Expr *&expr, DeclContext *dc,
                                       ContextualTypeInfo contextualInfo,
                                       TypeCheckExprOptions options) {
-  SyntacticElementTarget target(
-      expr, dc, contextualInfo.purpose, contextualInfo.getType(),
-      options.contains(TypeCheckExprFlags::IsDiscarded));
+  SyntacticElementTarget target(expr, dc, contextualInfo.purpose,
+                                contextualInfo.getType());
   auto resultTarget = typeCheckExpression(target, options);
   if (!resultTarget) {
     expr = target.getAsExpr();
@@ -349,7 +349,7 @@ Type TypeChecker::typeCheckParameterDefault(Expr *&defaultValue,
   SyntacticElementTarget defaultExprTarget(
       defaultValue, DC,
       isAutoClosure ? CTP_AutoclosureDefaultParameter : CTP_DefaultParameter,
-      paramType, /*isDiscarded=*/false);
+      paramType);
 
   auto paramInterfaceTy = paramType->mapTypeOutOfEnvironment();
 
@@ -746,8 +746,7 @@ bool TypeChecker::typeCheckForEachPreamble(DeclContext *dc, ForEachStmt *stmt,
       if (!boolType)
         return true;
 
-      SyntacticElementTarget whereClause(where, dc, {boolType, CTP_Condition},
-                                         /*isDiscarded=*/false);
+      SyntacticElementTarget whereClause(where, dc, {boolType, CTP_Condition});
       auto result = typeCheckTarget(whereClause);
       if (!result)
         return true;
@@ -1601,6 +1600,34 @@ void ConstraintSystem::print(raw_ostream &out) const {
 }
 
 /// Determine the semantics of a checked cast operation.
+
+static bool isConcreteNoncopyable(Type type) {
+  type = type->getWithoutSpecifierType();
+  return type->isNoncopyable() && !type->getOptionalObjectType() &&
+         !type->isAnyExistentialType() && !type->hasArchetype() &&
+         !type->hasTypeParameter() && !type->hasOpenedExistential() &&
+         !type->hasError();
+}
+
+bool TypeChecker::isStaticallyImpossibleNoncopyableCast(Type fromType,
+                                                        Type toType) {
+  // A concrete non-`Copyable` value can't become a `Copyable` one, and a
+  // `Copyable` value (or container) can't hold a concrete non-`Copyable` one.
+  return (isConcreteNoncopyable(fromType) && toType->isCopyable()) ||
+         (fromType->isCopyable() && isConcreteNoncopyable(toType));
+}
+
+std::optional<CheckedCastKind>
+TypeChecker::noncopyableOptionalPayloadCastKind(Type fromType, Type toType,
+                                                DeclContext *dc) {
+  Type payloadType = fromType->getOptionalObjectType();
+  if (!payloadType || !payloadType->isNoncopyable() ||
+      payloadType->getOptionalObjectType() || toType->getOptionalObjectType())
+    return std::nullopt;
+  return typeCheckCheckedCast(payloadType, toType,
+                              CheckedCastContextKind::None, dc);
+}
+
 CheckedCastKind
 TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
                                   CheckedCastContextKind contextKind,
@@ -1628,6 +1655,12 @@ TypeChecker::typeCheckCheckedCast(Type fromType, Type toType,
     // Noncopyable metatypes and casts between noncopyables and metatypes
     return CheckedCastKind::Unresolved;
   }
+
+  // A cast the runtime would always answer "no" is reported as such, so the
+  // caller warns that it always fails.
+  if (involvesNoncopyable &&
+      isStaticallyImpossibleNoncopyableCast(fromType, toType))
+    return CheckedCastKind::Unresolved;
 
   // Anything bridges to AnyObject
   if (toType->isAnyObject()) {
@@ -2268,6 +2301,36 @@ ForcedCheckedCastExpr *swift::findForcedDowncast(ASTContext &ctx, Expr *expr) {
   return nullptr;
 }
 
+/// Whether \p expr names a binding, or a path of stored properties rooted at
+/// one, such that consuming it would invalidate that storage.
+static bool isConsumableStorageRef(ModuleDecl *module, Expr *expr) {
+  auto isStoredVar = [&](ValueDecl *decl, AccessSemantics semantics) {
+    auto *vd = dyn_cast_or_null<VarDecl>(decl);
+    return vd && vd->isAccessedViaPhysicalStorage(semantics, AccessKind::Read,
+                                                  module,
+                                                  ResilienceExpansion::Minimal);
+  };
+
+  while (true) {
+    if (auto *dre = dyn_cast<DeclRefExpr>(expr))
+      return isStoredVar(dre->getDecl(), dre->getAccessSemantics());
+
+    if (auto *le = dyn_cast<LoadExpr>(expr)) {
+      expr = le->getSubExpr();
+      continue;
+    }
+
+    if (auto *mre = dyn_cast<MemberRefExpr>(expr)) {
+      if (!isStoredVar(mre->getMember().getDecl(), mre->getAccessSemantics()))
+        return false;
+      expr = mre->getBase();
+      continue;
+    }
+
+    return false;
+  }
+}
+
 bool swift::canAddExplicitConsume(constraints::Solution &sol,
                                   ModuleDecl *module,
                                   Expr *expr) {
@@ -2276,6 +2339,11 @@ bool swift::canAddExplicitConsume(constraints::Solution &sol,
   // Is it already wrapped in a `consume`?
   if (isa<ConsumeExpr>(expr))
     return false;
+
+  // Under the new move checker, you can write `consume` on an rvalue,
+  // so only suggest writing it if storage is being consumed.
+  if (module->getASTContext().SILOpts.EnableLifetimeResolution)
+    return isConsumableStorageRef(module, expr);
 
   // Is this expression valid to wrap inside a `consume`?
   auto diags = findSyntacticErrorForConsume(module, SourceLoc(), expr,

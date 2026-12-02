@@ -74,7 +74,10 @@ class FindCapturedVars : public ASTWalker {
   OpaqueValueExpr *OpaqueValue = nullptr;
   SourceLoc CaptureLoc;
   DeclContext *CurDC;
-  bool NoEscape, ObjC, HasCalledAtMostOnceSemantics;
+  bool NoEscape, ObjC;
+  /// Whether calling this function consumes it, which lets its body consume
+  /// captures.
+  bool IsCallConsuming;
   /// Whether this function can be destroyed without running, which is true
   /// for every function except an exactly-once closure.
   bool IsDeinitable;
@@ -85,11 +88,10 @@ class FindCapturedVars : public ASTWalker {
 
 public:
   FindCapturedVars(SourceLoc CaptureLoc, DeclContext *CurDC, bool NoEscape,
-                   bool ObjC, bool IsGenericFunction,
-                   bool HasCalledAtMostOnceSemantics, bool IsDeinitable = true)
+                   bool ObjC, bool IsGenericFunction, bool IsCallConsuming,
+                   bool IsDeinitable = true)
       : Context(CurDC->getASTContext()), CaptureLoc(CaptureLoc), CurDC(CurDC),
-        NoEscape(NoEscape), ObjC(ObjC),
-        HasCalledAtMostOnceSemantics(HasCalledAtMostOnceSemantics),
+        NoEscape(NoEscape), ObjC(ObjC), IsCallConsuming(IsCallConsuming),
         IsDeinitable(IsDeinitable), HasGenericParamCaptures(IsGenericFunction) {
   }
 
@@ -437,7 +439,7 @@ public:
               CurDC->getParentModule(), CurDC->getResilienceExpansion()))
         Flags |= CapturedValue::IsDirect;
 
-      if (HasCalledAtMostOnceSemantics && var->isSendingCapture())
+      if (IsCallConsuming && var->isSendingCapture())
         Flags |= CapturedValue::IsSending;
     }
 
@@ -445,7 +447,7 @@ public:
     if (NoEscape)
       Flags |= CapturedValue::IsNoEscape;
 
-    if (HasCalledAtMostOnceSemantics && ConsumedValues.count(D))
+    if (IsCallConsuming && ConsumedValues.count(D) && canOwnCapture(D))
       Flags |= CapturedValue::IsConsumed;
 
     addCapture(CapturedValue(D, Flags, DRE->getStartLoc()));
@@ -518,7 +520,7 @@ public:
       if (!NoEscape)
         Flags &= ~CapturedValue::IsNoEscape;
 
-      if (!HasCalledAtMostOnceSemantics) {
+      if (!IsCallConsuming) {
         // Regular closures cannot consume their captures.
         Flags &= ~CapturedValue::IsConsumed;
         // ... or have `sending` captures.
@@ -565,7 +567,7 @@ public:
     if (isa<NominalTypeDecl>(D))
       return Action::SkipNode();
 
-    if (HasCalledAtMostOnceSemantics) {
+    if (IsCallConsuming) {
       if (auto *PBD = dyn_cast<PatternBindingDecl>(D)) {
         auto *var = PBD->getSingleVar();
         if (var && var->hasStorage()) {
@@ -774,6 +776,100 @@ public:
     return V;
   }
 
+  /// Returns true if this closure can own the noncopyable value \p D that it
+  /// captures, and so consume it.
+  bool canOwnCapture(ValueDecl *D) const {
+    auto *var = dyn_cast<VarDecl>(D);
+    if (!var)
+      return true;
+
+    // A binding of a noncopyable value that only needs a borrow of the match
+    // is a borrow of the value.
+    if (var->getBindingOwnership() == LoweredOwnership::Shared)
+      return false;
+
+    return var->supportsMutation() ||
+           getOwningContext(var) == var->getDeclContext();
+  }
+
+  /// Returns the context that owns \p var for the purposes of capturing it in
+  /// the current closure. If there is a closure or function between this
+  /// closure and the declaration of \p var that can run more than once, it
+  /// owns the capture. Otherwise, the original context that declares \p var
+  /// owns it. For example:
+  ///
+  /// \code
+  ///   func f() {
+  ///     let x = NC()
+  ///     let g = {
+  ///       let _ = { @callable(once) in x } // owner of `x`: `g`
+  ///     }
+  ///     let h = { @callable(once) in
+  ///       let _ = { @callable(once) in x } // owner of `x`: `f`
+  ///     }
+  ///   }
+  /// \endcode
+  DeclContext *getOwningContext(VarDecl *var) const {
+    auto *varDC = var->getDeclContext();
+    if (!varDC->isLocalContext())
+      return varDC;
+
+    for (auto *dc = CurDC->getParent(); dc && dc != varDC;
+         dc = dc->getParent()) {
+      // A closure whose call consumes it owns its captures and can give them
+      // away. Any other closure or function can run more than once.
+      if (auto *closure = dyn_cast<AbstractClosureExpr>(dc)) {
+        if (!closure->isCallConsuming())
+          return closure;
+      } else if (isa<AbstractFunctionDecl>(dc)) {
+        return dc;
+      }
+    }
+    return varDC;
+  }
+
+  /// Returns true if the representation of a value of \p type depends on
+  /// abstraction, as that of a function or a metatype does, possibly as an
+  /// element of a tuple or the payload of an optional.
+  static bool hasAbstractionDependentRepresentation(Type type) {
+    type = type->getWithoutSpecifierType();
+    if (auto objectType = type->getOptionalObjectType())
+      return hasAbstractionDependentRepresentation(objectType);
+    if (auto *tuple = type->getAs<TupleType>()) {
+      return llvm::any_of(tuple->getElementTypes(), [](Type elementType) {
+        return hasAbstractionDependentRepresentation(elementType);
+      });
+    }
+    return type->is<AnyFunctionType>() || type->is<AnyMetatypeType>();
+  }
+
+  /// Returns true if \p type is a COM existential, possibly as the payload of
+  /// an optional.
+  static bool isCOMExistential(Type type) {
+    return type->getWithoutSpecifierType()
+        ->lookThroughAllOptionalTypes()
+        ->isCOMExistentialType();
+  }
+
+  /// Returns true if \p cast is an `is` check that only borrows its operand.
+  /// SILGen lowers an `is` check of a value to a type test that reads it in
+  /// place, unless a COM existential is involved or the value's
+  /// representation depends on abstraction (see emitIsa() and
+  /// canUseTypeTestForIsa()).
+  static bool isBorrowingIsCheck(ExplicitCastExpr *cast) {
+    auto *isExpr = dyn_cast<IsExpr>(cast);
+    if (!isExpr || isExpr->getCastKind() != CheckedCastKind::ValueCast)
+      return false;
+
+    auto type = cast->getSubExpr()->getType();
+    auto castType = isExpr->getCastType();
+    if (!type || !castType)
+      return false;
+
+    return !isCOMExistential(type) && !isCOMExistential(castType) &&
+           !hasAbstractionDependentRepresentation(type);
+  }
+
   /// Check whether the given expression represents a consuming use of some
   /// non-Copyable value and record the value as "consumed" by the closure.
   ///
@@ -811,8 +907,9 @@ public:
       }
     }
 
-    // Casts are consuming operations.
-    if (auto *cast = dyn_cast<ExplicitCastExpr>(E)) {
+    // Casts are consuming operations, except for most `is` checks.
+    if (auto *cast = dyn_cast<ExplicitCastExpr>(E);
+        cast && !isBorrowingIsCheck(cast)) {
       if (auto *V = getReferencedConsumableValue(cast->getSubExpr()))
         recordConsumingUse(V);
     }
@@ -826,8 +923,7 @@ public:
       bool isInitializer = false;
       if (auto *callee =
               callSite->getCalledValue(/*skipFunctionConversions=*/true)) {
-        // Calling an at-most-once value is a consuming operation.
-        if (fnTy->hasCalledAtMostOnceSemantics())
+        if (fnTy->isCallConsuming())
           recordConsumingUse(callee);
 
         isInitializer = isa<ConstructorDecl>(callee);
@@ -856,7 +952,7 @@ public:
       checkType(E->getType(), E->getLoc());
     }
 
-    if (HasCalledAtMostOnceSemantics)
+    if (IsCallConsuming)
       recordConsumedValues(E);
 
     // Some kinds of expression don't really evaluate their subexpression,
@@ -969,7 +1065,7 @@ public:
     }
 
     // `return` of a non-Copyable value is a consuming use.
-    if (HasCalledAtMostOnceSemantics && isa<ReturnStmt>(S)) {
+    if (IsCallConsuming && isa<ReturnStmt>(S)) {
       auto *returnStmt = cast<ReturnStmt>(S);
       if (returnStmt->hasResult()) {
         if (auto *V = getReferencedConsumableValue(returnStmt->getResult()))
@@ -1042,10 +1138,9 @@ CaptureInfo CaptureInfoRequest::evaluate(Evaluator &evaluator,
 
   auto fnType = type->castTo<AnyFunctionType>();
   bool isNoEscape = fnType->isNoEscape();
-  bool hasCalledAtMostOnceSemantics = fnType->hasCalledAtMostOnceSemantics();
   FindCapturedVars finder(AFD->getLoc(), AFD, isNoEscape, AFD->isObjC(),
                           AFD->hasGenericParamList(),
-                          hasCalledAtMostOnceSemantics);
+                          fnType->isCallConsuming());
 
   if (auto *body = AFD->getTypecheckedBody())
     body->walk(finder);
@@ -1123,10 +1218,10 @@ void TypeChecker::computeCaptures(AbstractClosureExpr *ACE) {
 
   auto fnType = type->castTo<FunctionType>();
   bool isNoEscape = fnType->isNoEscape();
-  bool hasCalledAtMostOnceSemantics = fnType->hasCalledAtMostOnceSemantics();
   FindCapturedVars finder(ACE->getLoc(), ACE, isNoEscape,
                           /*isObjC=*/false, /*isGeneric=*/false,
-                          hasCalledAtMostOnceSemantics, fnType->isDeinitable());
+                          fnType->isCallConsuming(),
+                          !fnType->isNondeinitable());
   body->walk(finder);
 
   finder.checkType(type, ACE->getLoc());
@@ -1146,16 +1241,15 @@ CaptureInfo ParamCaptureInfoRequest::evaluate(Evaluator &evaluator,
   // A generic function always captures outer generic parameters.
   bool isGeneric = DC->isInnermostContextGeneric();
 
-  bool hasCalledAtMostOnceSemantics = false;
+  bool isCallConsuming = false;
   if (auto *closure = dyn_cast<AbstractClosureExpr>(E)) {
-    hasCalledAtMostOnceSemantics = closure->hasCalledAtMostOnceSemantics();
+    isCallConsuming = closure->isCallConsuming();
   }
 
   FindCapturedVars finder(E->getLoc(), DC,
                           /*isNoEscape=*/false,
                           /*isObjC=*/false,
-                          /*IsGeneric*/ isGeneric,
-                          hasCalledAtMostOnceSemantics);
+                          /*IsGeneric*/ isGeneric, isCallConsuming);
   E->walk(finder);
 
   if (!DC->getParent()->isLocalContext() &&
@@ -1184,7 +1278,7 @@ CaptureInfo PatternBindingCaptureInfoRequest::evaluate(Evaluator &evaluator,
                           /*NoEscape=*/false,
                           /*ObjC=*/false,
                           /*IsGenericFunction*/ false,
-                          /*HasCalledAtMostOnceSemantics=*/false);
+                          /*IsCallConsuming=*/false);
   init->walk(finder);
 
   auto &ctx = DC->getASTContext();

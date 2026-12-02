@@ -400,6 +400,7 @@ swift::constraints::getConversionBehavior(Type type) {
       canType->dump(out);
     });
   }
+  llvm_unreachable("covered switch");
 }
 
 bool swift::constraints::hasProperSubtypes(Type type) {
@@ -432,6 +433,7 @@ bool swift::constraints::hasProperSubtypes(Type type) {
   case ConversionBehavior::Unknown:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 bool swift::constraints::hasProperSupertypes(Type type) {
@@ -476,6 +478,7 @@ bool swift::constraints::hasProperSupertypes(Type type) {
   case ConversionBehavior::Unknown:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 static ClassDecl *getBridgedObjCClass(ClassDecl *classDecl) {
@@ -753,8 +756,11 @@ ConflictReason swift::constraints::checkConversion(ConformanceCache &cache,
         auto lhsParam = lhsParams[i];
         auto rhsParam = rhsParams[i];
 
-        if (lhsParam.isInOut() != rhsParam.isInOut())
+        if (lhsParam.isInOut() != rhsParam.isInOut() &&
+            (!lhsParam.getPlainType()->is<TypeVariableType>() ||
+             !lhsParam.getPlainType()->castTo<TypeVariableType>()->getImpl().canBindToInOut())) {
           return ConflictReason(ConflictFlag::FunctionParamFlags);
+        }
 
         if (lhsParam.isVariadic() != rhsParam.isVariadic())
           return ConflictReason(ConflictFlag::FunctionParamFlags);
@@ -1448,7 +1454,8 @@ static Type subtypeJoinMeetImpl(Operation op, Type lhs, Type rhs,
         auto lhsParam = lhsFunc->getParams()[i];
         auto rhsParam = rhsFunc->getParams()[i];
 
-        if (lhsParam.getParameterFlags() != rhsParam.getParameterFlags())
+        if (lhsParam.getParameterFlags() != rhsParam.getParameterFlags() ||
+            lhsParam.getAccessScope() != rhsParam.getAccessScope())
           return fail();
 
         Type paramType;

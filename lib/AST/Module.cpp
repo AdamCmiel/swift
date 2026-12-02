@@ -305,7 +305,11 @@ void SourceLookupCache::addToUnqualifiedLookupCache(Range items,
       if (onlyDerivatives)
         if (AbstractFunctionDecl *AFD = getDerivative())
           CustomDerivatives.push_back(AFD);
-      if (!onlyOperators && !onlyDerivatives && VD->hasName()) {
+      // Skip a '@specialized' declaration without a body so that calls in this
+      // module still find the imported declaration: it names that declaration
+      // instead of declaring one.
+      if (!onlyOperators && !onlyDerivatives && VD->hasName() &&
+          !SpecializedAttr::isSpecializationDeclaration(VD)) {
         TopLevelValues.add(VD);
         if (VD->getAttrs().hasAttribute<CustomAttr>())
           MayHaveAuxiliaryDecls.push_back(VD);
@@ -1267,6 +1271,7 @@ std::optional<MacroRole> SourceFile::getFulfilledMacroRole() const {
   case GeneratedSourceInfo::SyntheticMacro:
     return std::nullopt;
   }
+  llvm_unreachable("covered switch");
 }
 
 SourceFile *SourceFile::getEnclosingSourceFile() const {
@@ -1655,11 +1660,11 @@ void ModuleDecl::getDisplayDeclsRecursivelyAndImports(
   // Look up imports recursively.
   collectExportedImports(this, importCollector);
   for (const auto &QI : importCollector.qualifiedImports) {
-    auto Module = QI.getFirst();
+    auto Module = QI.first;
     if (importCollector.imports.contains(Module))
       continue;
 
-    auto &Decls = QI.getSecond();
+    auto &Decls = QI.second;
     results.append(Decls.begin(), Decls.end());
   }
 

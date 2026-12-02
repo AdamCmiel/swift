@@ -236,7 +236,8 @@ class NullaryContinuationJob : public Job {
 
 private:
   SWIFT_ATTRIBUTE_UNUSED AsyncTask *Task;
-  AsyncTask *Continuation;
+  AsyncTask *__ptrauth_swift_nullary_continuation_job_continuation
+      Continuation;
 
 public:
   NullaryContinuationJob(AsyncTask *task, JobPriority priority, AsyncTask *continuation)
@@ -577,6 +578,12 @@ public:
   /// Flag that the task is to be enqueued on the provided executor and actually
   /// enqueue it.
   void flagAsAndEnqueueOnExecutor(SerialExecutorRef newExecutor);
+
+  /// Flag that the task is to be enqueued on the provided executor, but return
+  /// the job to enqueue instead of enqueuing it. This is either the task itself
+  /// or a stealer for it, and the caller must either enqueue it on
+  /// `newExecutor` or run it on the current thread as `newExecutor` would.
+  Job *flagAsEnqueuedOnExecutor(SerialExecutorRef newExecutor);
 
   /// Flag that this task is now completed. This normally does not do anything
   /// but can be used to locally insert logging.
@@ -1009,6 +1016,11 @@ public:
 
   bool isFuture() const { return Flags.task_isFuture(); }
 
+  /// Is the operation of this task a synchronous function?
+  bool hasSynchronousOperation() const {
+    return Flags.task_hasSynchronousOperation();
+  }
+
   FutureFragment *futureFragment() {
     assert(isFuture());
     return reinterpret_cast<FutureFragment *>(
@@ -1237,6 +1249,20 @@ public:
       asyncEntryPoint;
   void *closureContext;
   SwiftError *errorResult;
+};
+
+/// Storage that is allocated before the initial AsyncContext of a synchronous
+/// discarding task.
+///
+/// It has no 'errorResult', no 'indirectResult' and the operation is
+/// synchronous.
+class SynchronousDiscardingContextPrefix {
+public:
+  using FunctionType = SWIFT_CC(swift) void(SWIFT_CONTEXT void *);
+
+  /// The synchronous task function, which is called with `closureContext`
+  FunctionType *__ptrauth_swift_synchronous_task_operation function;
+  void *closureContext;
 };
 
 } // end namespace swift

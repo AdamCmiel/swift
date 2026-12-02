@@ -84,7 +84,7 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second,
   case ConstraintKind::CheckedCast:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
@@ -167,7 +167,7 @@ Constraint::Constraint(ConstraintKind Kind, Type First, Type Second, Type Third,
   case ConstraintKind::CheckedCast:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
@@ -270,13 +270,13 @@ Constraint::Constraint(ConstraintKind kind, ConstraintFix *fix, Type first,
 }
 
 Constraint::Constraint(ASTNode node, ContextualTypeInfo context,
-                       bool isDiscarded, ConstraintLocator *locator,
+                       ConstraintLocator *locator,
                        ArrayRef<TypeVariableType *> typeVars)
     : Kind(ConstraintKind::SyntacticElement), NumTypeVariables(typeVars.size()),
       HasFix(false), HasDeclContext(false), HasRestriction(false),
       IsActive(false), IsDisabled(false), IsDisabledForPerformance(false),
       RememberChoice(false), IsFavored(false), IsIsolated(false),
-      isDiscarded(isDiscarded), SyntacticElement{node}, Locator(locator) {
+      SyntacticElement{node}, Locator(locator) {
   std::copy(typeVars.begin(), typeVars.end(), getTypeVariablesBuffer().begin());
   *getTrailingObjects<ContextualTypeInfo>() = context;
 }
@@ -413,7 +413,7 @@ void Constraint::print(llvm::raw_ostream &Out, SourceManager *sm,
       Out << " dynamic callable applicable fn "; break;
   case ConstraintKind::DynamicTypeOf: Out << " dynamicType type of "; break;
   case ConstraintKind::EscapableFunctionOf: Out << " @escaping type of "; break;
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
     Out << " @callable(once) type of ";
     break;
   case ConstraintKind::OpenedExistentialOf: Out << " opened archetype of "; break;
@@ -641,7 +641,7 @@ gatherReferencedTypeVars(Constraint *constraint,
   case ConstraintKind::ValueMember:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::ForEachElement:
   case ConstraintKind::OptionalObject:
@@ -997,17 +997,14 @@ Constraint *Constraint::createApplicableFunction(
 
 Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
                                                ASTNode node,
-                                               ConstraintLocator *locator,
-                                               bool isDiscarded) {
-  return createSyntacticElement(cs, node, ContextualTypeInfo(), locator,
-                                isDiscarded);
+                                               ConstraintLocator *locator) {
+  return createSyntacticElement(cs, node, ContextualTypeInfo(), locator);
 }
 
 Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
                                                ASTNode node,
                                                ContextualTypeInfo context,
-                                               ConstraintLocator *locator,
-                                               bool isDiscarded) {
+                                               ConstraintLocator *locator) {
   // Collect type variables.
   SmallPtrSetVector<TypeVariableType *, 4> typeVars;
   if (auto contextTy = context.getType())
@@ -1019,8 +1016,7 @@ Constraint *Constraint::createSyntacticElement(ConstraintSystem &cs,
       typeVars.size(), /*hasFix=*/0, /*hasDeclContext=*/0,
       /*hasContextualTypeInfo=*/1, /*hasOverloadChoice=*/0);
   void *mem = cs.getAllocator().Allocate(size, alignof(Constraint));
-  return new (mem)
-      Constraint(node, context, isDiscarded, locator, typeVars.getArrayRef());
+  return new (mem) Constraint(node, context, locator, typeVars.getArrayRef());
 }
 
 std::optional<TrailingClosureMatching>

@@ -444,6 +444,10 @@ bool BridgedType::mayHaveCustomDeinit(BridgedFunction f) const {
   return unbridged().mayHaveCustomDeinit(*f.getFunction());
 }
 
+bool BridgedType::isOrContainsRawLayout(BridgedFunction f) const {
+  return unbridged().isOrContainsRawLayout(*f.getFunction());
+}
+
 SwiftInt BridgedType::getCaseIdxOfEnumType(BridgedStringRef name) const {
   return unbridged().getCaseIdxOfEnumType(name.unbridged());
 }
@@ -575,6 +579,28 @@ BridgedType BridgedType::getFunctionTypeWithCalleeConvention(
   return swift::SILType::getPrimitiveObjectType(newType);
 }
 
+BridgedOptionalExecutionSemantics
+BridgedType::getFunctionExecutionSemantics() const {
+  if (auto semantics =
+          unbridged().castTo<swift::SILFunctionType>()->getExecutionSemantics())
+    return *semantics;
+  return {};
+}
+
+BridgedType BridgedType::getFunctionTypeWithExecutionSemantics(
+    bool hasExecutionSemantics,
+    swift::ExecutionSemantics executionSemantics) const {
+  auto fnType = unbridged().castTo<swift::SILFunctionType>();
+  auto newType = fnType->getWithExtInfo(
+      fnType->getExtInfo()
+          .intoBuilder()
+          .withExecutionSemantics(hasExecutionSemantics
+                                      ? std::optional(executionSemantics)
+                                      : std::nullopt)
+          .build());
+  return swift::SILType::getPrimitiveObjectType(newType);
+}
+
 BridgedArgumentConvention BridgedType::getCalleeConvention() const {
   auto fnType = unbridged().getAs<swift::SILFunctionType>();
   return getArgumentConvention(fnType->getCalleeConvention());
@@ -614,6 +640,7 @@ swift::ValueOwnershipKind BridgedValue::unbridge(Ownership ownership) {
     case BridgedValue::Ownership::Guaranteed: return swift::OwnershipKind::Guaranteed;
     case BridgedValue::Ownership::None:       return swift::OwnershipKind::None;
   }
+  llvm_unreachable("covered switch");
 }
 
 swift::ValueBase * _Nonnull BridgedValue::getSILValue() const {
@@ -756,6 +783,11 @@ bool BridgedArgument::FunctionArgument_isLexical() const {
 bool BridgedArgument::FunctionArgument_isClosureCapture() const {
   return llvm::cast<swift::SILFunctionArgument>(
     getArgument())->isClosureCapture();
+}
+
+bool BridgedArgument::FunctionArgument_isNoImplicitCopy() const {
+  return llvm::cast<swift::SILFunctionArgument>(
+    getArgument())->isNoImplicitCopy();
 }
 
 OptionalBridgedDeclObj BridgedArgument::getDecl() const {
@@ -1148,6 +1180,10 @@ bool BridgedFunction::shouldOptimize() const {
   return getFunction()->shouldOptimize();
 }
 
+bool BridgedFunction::isOptimizedForSize() const {
+  return getFunction()->optimizeForSize();
+}
+
 bool BridgedFunction::isReferencedInModule() const {
   return getFunction()->getRefCount() != 0;
 }
@@ -1164,12 +1200,24 @@ void BridgedFunction::setIsPerformanceConstraint(bool isPerfConstraint) const {
   getFunction()->setIsPerformanceConstraint(isPerfConstraint);
 }
 
+void BridgedFunction::addSemanticsAttr(BridgedStringRef attrName) const {
+  getFunction()->addSemanticsAttr(attrName.unbridged());
+}
+
 bool BridgedFunction::hasOwnershipForTrivialValues() const {
   return getFunction()->hasOwnershipForTrivialValues();
 }
 
 void BridgedFunction::setOwnershipForTrivialValues(bool hotv) const {
   getFunction()->setOwnershipForTrivialValues(hotv);
+}
+
+bool BridgedFunction::hasUnresolvedLifetimes() const {
+  return getFunction()->hasUnresolvedLifetimes();
+}
+
+void BridgedFunction::setHasUnresolvedLifetimes(bool unresolved) const {
+  getFunction()->setHasUnresolvedLifetimes(unresolved);
 }
   
 
@@ -1191,6 +1239,10 @@ bool BridgedFunction::conformanceMatchesActorIsolation(BridgedConformance confor
 
 bool BridgedFunction::isSpecialization() const {
   return getFunction()->isSpecialization();
+}
+
+bool BridgedFunction::isExportedSpecialization() const {
+  return getFunction()->isExportedSpecialization();
 }
 
 bool BridgedFunction::isResilientNominalDecl(BridgedDeclObj decl) const {
@@ -1388,6 +1440,10 @@ bool BridgedInstruction::maySuspend() const {
   return unbridged()->maySuspend();
 }
 
+bool BridgedInstruction::isAllocatingStack() const {
+  return unbridged()->isAllocatingStack();
+}
+
 bool BridgedInstruction::shouldBeForwarding() const {
   return llvm::isa<swift::OwnershipForwardingSingleValueInstruction>(unbridged()) ||
          llvm::isa<swift::OwnershipForwardingTermInst>(unbridged()) ||
@@ -1461,8 +1517,16 @@ SwiftInt BridgedInstruction::LoadInst_getLoadOwnership() const {
   return (SwiftInt)getAs<swift::LoadInst>()->getOwnershipQualifier();
 }
 
+void BridgedInstruction::LoadBorrow_setValueHint(BridgedValue v) const {
+  getAs<swift::LoadBorrowInst>()->setValueHint(v.getSILValue());
+}
+
 bool BridgedInstruction::LoadBorrowInst_isUnchecked() const {
   return (SwiftInt)getAs<swift::LoadBorrowInst>()->isUnchecked();
+}
+
+void BridgedInstruction::LoadBorrowInst_setUnchecked(bool unchecked) const {
+  getAs<swift::LoadBorrowInst>()->setUnchecked(unchecked);
 }
 
 BridgedInstruction::BuiltinValueKind BridgedInstruction::BuiltinInst_getID() const {
@@ -1571,6 +1635,12 @@ bool BridgedInstruction::OpenExistentialAddr_isImmutable() const {
     case swift::OpenedExistentialAccess::Immutable: return true;
     case swift::OpenedExistentialAccess::Mutable: return false;
   }
+}
+
+void BridgedInstruction::OpenExistentialAddr_setImmutable(bool immutable) const {
+  getAs<swift::OpenExistentialAddrInst>()->setAccessKind(
+      immutable ? swift::OpenedExistentialAccess::Immutable
+                : swift::OpenedExistentialAccess::Mutable);
 }
 
 BridgedGenericEnvironment BridgedInstruction::OpenExistentialRefInst_getDefinedGenericEnvironment() const {
@@ -2381,6 +2451,14 @@ bool BridgedSILDebugVariable::isLet() const {
   return unbridge().isLet();
 }
 
+void BridgedSILDebugVariable::clearType() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->Type = std::nullopt;
+}
+
+void BridgedSILDebugVariable::clearDIExpr() {
+  reinterpret_cast<swift::SILDebugVariable *>(&storage)->DIExpr = {};
+}
+
 OptionalBridgedDeclObj BridgedInstruction::DebugValue_getDecl() const {
   return {getAs<swift::DebugValueInst>()->getDecl()};
 }
@@ -2407,12 +2485,18 @@ bool BridgedInstruction::DebugValue_hasVarInfo() const {
 BridgedSILDebugVariable BridgedInstruction::DebugValue_getVarInfo() const {
   return BridgedSILDebugVariable(getAs<swift::DebugValueInst>()->getVarInfo().value());
 }
+BridgedType BridgedInstruction::DebugValue_getVarType() const {
+  return getAs<swift::DebugValueInst>()->getVarType();
+}
 
 OptionalBridgedBasicBlock BridgedInstruction::DebugValue_getDebugReconstructionBlock() const {
   return {getAs<swift::DebugValueInst>()->getDebugReconstructionBlock()};
 }
 BridgedBasicBlock BridgedInstruction::DebugValue_getOrCreateDebugReconstructionBlock() const {
   return {getAs<swift::DebugValueInst>()->getOrCreateDebugReconstructionBlock()};
+}
+void BridgedInstruction::DebugValue_clearDebugReconstructionBlock() const {
+  getAs<swift::DebugValueInst>()->setDebugReconstructionBlock(nullptr);
 }
 
 void BridgedInstruction::DebugValue_stripDeref(SwiftInt operandIdx) const {
@@ -2423,6 +2507,12 @@ void BridgedInstruction::DebugValue_prependDeref(SwiftInt operandIdx) const {
 }
 void BridgedInstruction::DebugValue_killOperand(SwiftInt operandIdx, BridgedType operandType) const {
   getAs<swift::DebugValueInst>()->killOperand(operandIdx, operandType.unbridged());
+}
+BridgedInstruction
+BridgedInstruction::DebugValue_replaceOperands(BridgedValueArray operands) const {
+  llvm::SmallVector<swift::SILValue, 16> operandValues;
+  return {getAs<swift::DebugValueInst>()->replaceOperands(
+      operands.getValues(operandValues))};
 }
 
 bool BridgedInstruction::AllocStack_hasVarInfo() const {
@@ -2826,6 +2916,7 @@ swift::SILBuilder BridgedBuilder::unbridged() const {
   case BridgedBuilder::InsertAt::intoGlobal:
     return swift::SILBuilder(BridgedGlobalVar(insertionObj).getGlobal());
   }
+  llvm_unreachable("covered switch");
 }
 
 swift::SILLocation BridgedBuilder::regularLoc() const {
@@ -2943,6 +3034,10 @@ BridgedInstruction BridgedBuilder::createDeallocStackRef(BridgedValue operand) c
       unbridged().createDeallocStackRef(regularLoc(), operand.getSILValue())};
 }
 
+BridgedInstruction BridgedBuilder::createDeallocPartialRef(BridgedValue operand, BridgedValue metatype) const {
+  return {unbridged().createDeallocPartialRef(regularLoc(), operand.getSILValue(), metatype.getSILValue())};
+}
+
 BridgedInstruction BridgedBuilder::createDeallocPack(BridgedValue operand) const {
   return {unbridged().createDeallocPack(regularLoc(), operand.getSILValue())};
 }
@@ -3034,6 +3129,12 @@ BridgedInstruction BridgedBuilder::createUncheckedOwnershipConversion(BridgedVal
                                                                       BridgedValue::Ownership ownership) const {
   return {unbridged().createUncheckedOwnershipConversion(regularLoc(), op.getSILValue(),
                                                          BridgedValue::unbridge(ownership))};
+}
+
+BridgedInstruction BridgedBuilder::createUncheckedOwnership(BridgedValue op,
+                                                            BridgedValue::Ownership forwardingOwnership) const {
+  return {unbridged().createUncheckedOwnership(regularLoc(), op.getSILValue(),
+                                               BridgedValue::unbridge(forwardingOwnership))};
 }
 
 BridgedInstruction BridgedBuilder::createLoadBorrow(BridgedValue op) const {
@@ -3236,8 +3337,19 @@ BridgedInstruction BridgedBuilder::createReturn(BridgedValue op) const {
   return {unbridged().createReturn(returnLoc(), op.getSILValue())};
 }
 
+BridgedInstruction BridgedBuilder::createReturnBorrow(BridgedValue op,
+                                                      BridgedValueArray enclosingValues) const {
+  llvm::SmallVector<swift::SILValue, 8> evs;
+  return {unbridged().createReturnBorrow(returnLoc(), op.getSILValue(),
+                                         enclosingValues.getValues(evs))};
+}
+
 BridgedInstruction BridgedBuilder::createThrow(BridgedValue op) const {
   return {unbridged().createThrow(regularLoc(), op.getSILValue())};
+}
+
+BridgedInstruction BridgedBuilder::createThrowAddr() const {
+  return {unbridged().createThrowAddr(regularLoc())};
 }
 
 BridgedInstruction BridgedBuilder::createUncheckedEnumData(BridgedValue enumVal, SwiftInt caseIdx,
@@ -3369,6 +3481,12 @@ BridgedInstruction BridgedBuilder::createStructExtract(BridgedValue str, SwiftIn
 BridgedInstruction BridgedBuilder::createStructElementAddr(BridgedValue addr, SwiftInt fieldIndex) const {
   swift::SILValue v = addr.getSILValue();
   return {unbridged().createStructElementAddr(
+      regularLoc(), v, v->getType().getFieldDecl(fieldIndex))};
+}
+
+BridgedInstruction BridgedBuilder::createRefElementAddr(BridgedValue ref, SwiftInt fieldIndex) const {
+  swift::SILValue v = ref.getSILValue();
+  return {unbridged().createRefElementAddr(
       regularLoc(), v, v->getType().getFieldDecl(fieldIndex))};
 }
 
@@ -3820,6 +3938,17 @@ OptionalBridgedWitnessTable BridgedContext::lookupWitnessTable(BridgedConformanc
     return {nullptr};
   }
   return {context->getModule()->lookUpWitnessTable(ref.getConcrete())};
+}
+
+OptionalBridgedWitnessTable BridgedContext::loadWitnessTable(BridgedConformance conformance) const {
+  swift::ProtocolConformanceRef ref = conformance.unbridged();
+  if (!ref.isConcrete()) {
+    return {nullptr};
+  }
+  swift::SILModule *mod = context->getModule();
+  // Only `LinkAll` deserializes witness tables which don't need to be deserialized.
+  mod->linkWitnessTable(ref.getConcrete(), swift::SILModule::LinkingMode::LinkAll);
+  return {mod->lookUpWitnessTable(ref.getConcrete())};
 }
 
 BridgedConformance BridgedContext::substOpaqueTypesWithUnderlyingTypes(BridgedConformance conformance) const {

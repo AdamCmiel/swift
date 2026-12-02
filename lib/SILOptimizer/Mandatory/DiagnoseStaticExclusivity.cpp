@@ -797,17 +797,6 @@ static void checkCaptureAccess(ApplySite Apply, AccessState &State) {
   }
 }
 
-/// If the given values has a SILFunctionType or an Optional<SILFunctionType>,
-/// return the SILFunctionType. Otherwise, return an invalid type.
-static CanSILFunctionType getSILFunctionTypeForValue(SILValue arg) {
-  SILType argTy = arg->getType();
-  // Handle `Optional<@convention(block) @noescape (_)->(_)>`
-  if (auto optionalObjTy = argTy.getOptionalObjectType())
-    argTy = optionalObjTy;
-
-  return argTy.getAs<SILFunctionType>();
-}
-
 /// Recursively check for conflicts with in-progress accesses at the given
 /// apply.
 ///
@@ -837,16 +826,14 @@ static void checkForViolationAtApply(ApplySite Apply, AccessState &State) {
   // First, check access to variables immediately captured at this apply site.
   checkCaptureAccess(Apply, State);
 
-  // Next, recursively check any noescape closures passed as arguments at this
-  // apply site.
+  // Next, recursively check any non-escaping closures passed as arguments at
+  // this apply site. This includes a closure with an @inout_aliasable capture
+  // whose function type is escaping. MandatoryAllocBoxToStack creates these when
+  // it promotes a box captured by a closure that is only called.
   TinyPtrVector<PartialApplyInst *> partialApplies;
-  for (SILValue Argument : Apply.getArguments()) {
-    auto FnType = getSILFunctionTypeForValue(Argument);
-    if (!FnType || !FnType->isNoEscape())
-      continue;
+  for (SILValue Argument : Apply.getArguments())
+    findNonEscapingClosuresForFunctionValue(Argument, partialApplies);
 
-    findClosuresForFunctionValue(Argument, partialApplies);
-  }
   // Continue recursively walking up the chain of applies if necessary.
   findClosuresForFunctionValue(Apply.getCallee(), partialApplies);
 
@@ -1081,24 +1068,17 @@ static void checkAccessedAddress(Operand *memOper, StorageMap &Accesses) {
 
 namespace {
 
-/// TODO: This is currently a module transform to ensure that source-level
-/// diagnostics, like DiagnoseInvalidCaptures run on closures (in addition to
-/// other callees) before this pass processes their parent functions. Otherwise,
-/// AccessSummaryAnalysis may crash on invalid SIL. Fix the pass manager to
-/// ensure that closures are always diagnosed before their parent. Then add an
-/// SCC transform to ensure that the previous diagnostic pass runs on all
-/// functions in the SCC before the next diagnostic pass. This will handle
-/// closures that call back into their parent. Then this can be converted to an
-/// SCC transform.
-class DiagnoseStaticExclusivity : public SILModuleTransform {
+/// A closure group transform, so that earlier diagnostic passes such as
+/// DiagnoseInvalidEscapingCaptures have run on a function's closures before
+/// AccessSummaryAnalysis reads them; otherwise it may crash on invalid SIL.
+class DiagnoseStaticExclusivity : public SILClosureGroupTransform {
 public:
   DiagnoseStaticExclusivity() {}
 
 private:
   void run() override {
-    for (auto &function : *getModule()) {
-      if (!function.isDefinition())
-        continue;
+    for (SILFunction *f : getGroup()) {
+      SILFunction &function = *f;
 
       // Don't rerun diagnostics on deserialized functions.
       if (function.wasDeserializedCanonical())

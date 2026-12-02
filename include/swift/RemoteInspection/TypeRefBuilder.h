@@ -546,10 +546,12 @@ public:
     }
 
     std::unique_ptr<FieldDescriptorBase>
-    getFieldDescriptor(const TypeRef *TR) override;
+    getFieldDescriptor(const TypeRef *TR,
+                       Mangle::ManglingFlavor Flavor) override;
 
     std::unique_ptr<BuiltinTypeDescriptorBase>
-    getBuiltinTypeDescriptor(const TypeRef *TR) override;
+    getBuiltinTypeDescriptor(const TypeRef *TR,
+                             Mangle::ManglingFlavor Flavor) override;
 
     /// Get the raw capture descriptor for a remote capture descriptor
     /// address.
@@ -1272,16 +1274,17 @@ public:
     ExtendedFunctionTypeFlags extFuncFlags;
     switch (flags.getRepresentation()) {
     case Demangle::ImplFunctionRepresentation::Thick:
-    case Demangle::ImplFunctionRepresentation::Closure:
       funcFlags = funcFlags.withConvention(FunctionMetadataConvention::Swift);
       break;
     case Demangle::ImplFunctionRepresentation::Thin:
     case Demangle::ImplFunctionRepresentation::Method:
     case Demangle::ImplFunctionRepresentation::ObjCMethod:
     case Demangle::ImplFunctionRepresentation::WitnessMethod:
+    case Demangle::ImplFunctionRepresentation::Closure:
       funcFlags = funcFlags.withConvention(FunctionMetadataConvention::Thin);
       break;
     case Demangle::ImplFunctionRepresentation::CFunctionPointer:
+    case Demangle::ImplFunctionRepresentation::COMMethod:
       funcFlags = funcFlags.withConvention(
           FunctionMetadataConvention::CFunctionPointer);
       break;
@@ -2467,6 +2470,12 @@ private:
           if (!demangledRoot || demangledRoot->getKind() != Node::Kind::Global)
             return std::nullopt;
           auto nomTypeDescriptorRoot = demangledRoot->getChild(0);
+          // A module's copy of a back-deployed type's descriptor is prefixed
+          // with a marker node.
+          if (nomTypeDescriptorRoot &&
+              nomTypeDescriptorRoot->getKind() ==
+                  Node::Kind::BackDeploymentCopy)
+            nomTypeDescriptorRoot = demangledRoot->getChild(1);
           if (!nomTypeDescriptorRoot || nomTypeDescriptorRoot->getKind() !=
                                             Node::Kind::NominalTypeDescriptor)
             return std::nullopt;

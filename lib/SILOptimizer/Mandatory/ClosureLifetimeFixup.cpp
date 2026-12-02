@@ -12,10 +12,12 @@
 
 #define DEBUG_TYPE "closure-lifetime-fixup"
 
+#include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
 #include "swift/SIL/BasicBlockDatastructures.h"
 #include "swift/SIL/DebugUtils.h"
 #include "swift/SIL/InstructionUtils.h"
+#include "swift/SIL/OwnershipLiveness.h"
 #include "swift/SIL/PrunedLiveness.h"
 #include "swift/SIL/SILArgument.h"
 #include "swift/SIL/SILBuilder.h"
@@ -476,9 +478,9 @@ swift::getNonEscapingClosureConversion(PartialApplyInst *pai) {
     return nullptr;
 
   // Only a [not_guaranteed] conversion is promoted unless the closure is
-  // at-most-once. See fixupClosureLifetimes.
+  // noncopyable. See fixupClosureLifetimes.
   if (cvt->isLifetimeGuaranteed() &&
-      !cvt->getType().hasCalledAtMostOnceSemantics())
+      !cvt->getType().castTo<SILFunctionType>()->isNoncopyable())
     return nullptr;
 
   if (getStackPromotablePartialApply(cvt) != pai)
@@ -488,6 +490,27 @@ swift::getNonEscapingClosureConversion(PartialApplyInst *pai) {
     return nullptr;
 
   return cvt;
+}
+
+/// Returns true if \p value stays live across each of a closure's
+/// \p lifetimeEnds.
+static bool isLiveAcrossClosureLifetime(
+    SILValue value, ArrayRef<SILInstruction *> lifetimeEnds) {
+  // A guaranteed function argument is live throughout the function.
+  if (auto *arg = dyn_cast<SILFunctionArgument>(value))
+    if (arg->getOwnershipKind() == OwnershipKind::Guaranteed)
+      return true;
+  if (lifetimeEnds.empty())
+    return false;
+  SSAPrunedLiveness liveness(value->getFunction());
+  liveness.initializeDef(value);
+  auto summary = liveness.computeSimple();
+  if (summary.innerBorrowKind != InnerBorrowKind::Contained ||
+      summary.addressUseKind != AddressUseKind::NonEscaping)
+    return false;
+  return llvm::all_of(lifetimeEnds, [&](SILInstruction *end) {
+    return liveness.isWithinBoundary(end);
+  });
 }
 
 /// Insert a mark_dependence for any non-trivial argument of a partial_apply.
@@ -503,10 +526,9 @@ static SILValue insertMarkDependenceForCapturedArguments(PartialApplyInst *pai,
       if (m->hasGuaranteedInitialKind())
         continue;
 
-    // An at-most-once closure's on-stack context takes ownership of its
-    // Copyable captures directly.
-    if (pai->hasCalledAtMostOnceSemantics() &&
-        !arg.get()->getType().isAddress())
+    // A noncopyable closure's on-stack context takes ownership of the
+    // values that the closure consumes.
+    if (pai->isNoncopyable() && !arg.get()->getType().isAddress())
       continue;
 
     curr = b.createMarkDependence(pai->getLoc(), curr, arg.get(),
@@ -615,8 +637,8 @@ collectStackClosureLifetimeEnds(SmallVectorImpl<SILInstruction *> &lifetimeEnds,
       continue;
     }
 
-    // at-most-once is always consumed by a call.
-    if (v->getType().hasCalledAtMostOnceSemantics() &&
+    // A closure whose call consumes it is always consumed by a call.
+    if (v->getType().isCallConsuming() &&
         (isa<ApplyInst>(consumer) || isa<TryApplyInst>(consumer))) {
       lifetimeEnds.push_back(consumer);
       continue;
@@ -641,6 +663,52 @@ static bool lookThroughMarkDependenceChainForValue(MarkDependenceInst *mark,
     return false;
   }
   return lookThroughMarkDependenceChainForValue(markChain, pai);
+}
+
+/// Returns true if \p use may write to or deinitialize the memory it uses.
+static bool mayModifyAddress(Operand *use) {
+  SILInstruction *user = use->getUser();
+  if (auto *copy = dyn_cast<CopyAddrInst>(user))
+    return use->get() == copy->getDest() || copy->isTakeOfSrc();
+  // A load [copy] only reads, but its memory behavior is conservatively
+  // reported as having side effects.
+  if (auto *load = dyn_cast<LoadInst>(user))
+    if (load->getOwnershipQualifier() == LoadOwnershipQualifier::Copy)
+      return false;
+  if (isa<EndAccessInst>(user) || isa<EndFormalScopeInst>(user))
+    return false;
+  if (auto site = ApplySite::isa(user)) {
+    if (site.isArgumentOperand(*use))
+      return !site.getCaptureConvention(*use).isGuaranteedConventionInCaller();
+  }
+  return user->mayWriteToMemory();
+}
+
+/// Move \p destroy, a destroy_value [dead_end], up to just after the last
+/// instruction in its block that defines or uses its operand, including
+/// interior uses such as the ends of inner borrow scopes. Does nothing if the
+/// operand has dependent uses whose liveness is not computed (for example, a
+/// partial_apply [on_stack] that captures the closure).
+static void hoistDeadEndDestroy(DestroyValueInst *destroy) {
+  SILValue value = destroy->getOperand();
+  InteriorLiveness liveness(value);
+  liveness.compute();
+  if (liveness.getAddressUseKind() != AddressUseKind::NonEscaping)
+    return;
+
+  auto *block = destroy->getParent();
+  auto insertPt = destroy->getIterator();
+  while (insertPt != block->begin()) {
+    auto &prev = *std::prev(insertPt);
+    if (llvm::is_contained(prev.getResults(), value) ||
+        liveness.getLiveness().isInterestingUser(&prev) !=
+            PrunedLiveness::NonUser) {
+      break;
+    }
+    --insertPt;
+  }
+  if (insertPt != destroy->getIterator())
+    destroy->moveBefore(&*insertPt);
 }
 
 /// Rewrite a partial_apply convert_escape_to_noescape sequence with a single
@@ -717,16 +785,15 @@ static SILValue tryRewriteToPartialApplyStack(
         }
       }
 
-      // An at-most-once closure's on-stack context takes ownership of
-      // its Copyable captured arguments unlike regular closures that always
-      // borrow. This is done because an at-most-once closure has a
-      // destructor. A move-only consuming capture has to be transferred
-      // into the closure, not borrowed as well.
+      // Unlike a regular closure, which always borrows its captures, a
+      // noncopyable closure's on-stack context takes ownership of the values
+      // that the closure consumes, which its destructor destroys if the
+      // closure isn't called. It borrows its other captures.
       bool isConsumedInCaller = ApplySite(origPA)
                                     .getArgumentConvention(arg)
                                     .isOwnedConventionInCaller();
-      if (origPA->hasCalledAtMostOnceSemantics() && !foundNoImplicitCopy &&
-          (!argValue->getType().isMoveOnly() || isConsumedInCaller)) {
+      if (origPA->isNoncopyable() && !foundNoImplicitCopy &&
+          isConsumedInCaller) {
         args.push_back(argValue);
         continue;
       }
@@ -823,6 +890,10 @@ static SILValue tryRewriteToPartialApplyStack(
   SmallVector<SILBasicBlock *, 8> discoveredBlocks;
   SSAPrunedLiveness closureLiveness(cvt->getFunction(), &discoveredBlocks);
   closureLiveness.initializeDef(closureOp);
+  // The closure is live until its lifetime ends, so that a write to an
+  // original during that time keeps its copy.
+  for (auto *lifetimeEnd : lifetimeEnds)
+    closureLiveness.updateForUse(lifetimeEnd, /*lifetimeEnding=*/true);
 
   llvm::SmallSetVector<SILValue, 4> borrowedOriginals;
 
@@ -837,11 +908,35 @@ static SILValue tryRewriteToPartialApplyStack(
                copy->printInContext(llvm::dbgs());
                llvm::dbgs() << "\n");
 
+    // With opaque values, SILGen's copy of an address-only capture is the
+    // copy_value borrowed above, not an alloc_stack. Borrow the original
+    // instead if it stays live for the closure's whole lifetime.
+    if (auto *borrow = dyn_cast<BeginBorrowInst>(copy)) {
+      auto *copyInst = dyn_cast<CopyValueInst>(borrow->getOperand());
+      if (copyInst && copyInst->hasOneUse() &&
+          site.getArgumentConvention(arg) ==
+              SILArgumentConvention::Indirect_In_Guaranteed &&
+          !newPA->isNoncopyable() &&
+          (!DisableCopyEliminationOfCopyableCapture ||
+           copy->getType().isMoveOnly()) &&
+          isLiveAcrossClosureLifetime(copyInst->getOperand(), lifetimeEnds)) {
+        LLVM_DEBUG(llvm::dbgs() << "++ borrowing the original instead\n");
+        borrow->setOperand(copyInst->getOperand());
+        borrowedOriginals.insert(copyInst->getOperand());
+        saveDeleteInst(copyInst);
+      }
+      continue;
+    }
+
     auto stack = dyn_cast<AllocStackInst>(copy);
     if (!stack) {
       LLVM_DEBUG(llvm::dbgs() << "-- not an alloc_stack\n");
       continue;
     }
+
+    // Complete OSSA lifetimes give the closure a lifetime end on every path.
+    // Without one, the check below would pass vacuously.
+    ASSERT(!lifetimeEnds.empty());
 
     if (DisableCopyEliminationOfCopyableCapture) {
       if (!copy->getType().isMoveOnly()) {
@@ -949,13 +1044,15 @@ static SILValue tryRewriteToPartialApplyStack(
         : public TransitiveAddressWalker<
               OrigUnmodifiedDuringClosureLifetimeWalker> {
       SSAPrunedLiveness &closureLiveness;
+      ArrayRef<SILInstruction *> lifetimeEnds;
       bool &origIsUnmodifiedDuringClosureLifetime;
 
     public:
       OrigUnmodifiedDuringClosureLifetimeWalker(
           SSAPrunedLiveness &closureLiveness,
+          ArrayRef<SILInstruction *> lifetimeEnds,
           bool &origIsUnmodifiedDuringClosureLifetime)
-          : closureLiveness(closureLiveness),
+          : closureLiveness(closureLiveness), lifetimeEnds(lifetimeEnds),
             origIsUnmodifiedDuringClosureLifetime(
                 origIsUnmodifiedDuringClosureLifetime) {}
 
@@ -964,11 +1061,14 @@ static SILValue tryRewriteToPartialApplyStack(
                    origUse->getUser()->printInContext(llvm::dbgs());
                    llvm::dbgs() << "\n");
 
-        // If the user doesn't write to memory, then it's harmless.
-        if (!origUse->getUser()->mayWriteToMemory()) {
+        // If the user doesn't write to the original, then it's harmless.
+        if (!mayModifyAddress(origUse)) {
           return true;
         }
-        if (closureLiveness.isWithinBoundary(origUse->getUser())) {
+        // isWithinBoundary() excludes the closure's lifetime ends, but the
+        // closure is still alive there.
+        if (closureLiveness.isWithinBoundary(origUse->getUser()) ||
+            llvm::is_contained(lifetimeEnds, origUse->getUser())) {
           origIsUnmodifiedDuringClosureLifetime = false;
           LLVM_DEBUG(llvm::dbgs() << "-- original has other possibly writing "
                                      "use during closure lifetime\n";
@@ -981,7 +1081,7 @@ static SILValue tryRewriteToPartialApplyStack(
     };
 
     OrigUnmodifiedDuringClosureLifetimeWalker origUseWalker(
-        closureLiveness, origIsUnmodifiedDuringClosureLifetime);
+        closureLiveness, lifetimeEnds, origIsUnmodifiedDuringClosureLifetime);
     switch (origUseWalker.walk(orig)) {
     case AddressUseKind::NonEscaping:
     case AddressUseKind::Dependent:
@@ -1012,7 +1112,7 @@ static SILValue tryRewriteToPartialApplyStack(
   closureOp->dump();
   llvm::errs() << "--- at\n";
   */
-  // The on-stack context of an at-most-once closure takes ownership of the
+  // The on-stack context of a noncopyable closure takes ownership of the
   // noncopyable address-only arguments that the closure consumes, so there
   // is nothing for the caller to destroy after the closure's lifetime ends.
   llvm::SmallPtrSet<SILValue, 4> addressArgsOwnedByClosure;
@@ -1028,7 +1128,8 @@ static SILValue tryRewriteToPartialApplyStack(
     // This getCapturedArg hack attempts to perfectly compensate for all the
     // other hacks involved in gathering new arguments above.
     // argValue may be 'undef'
-    auto insertCleanup = [&](SILBuilder &builder) {
+    auto insertCleanup = [&](SILBuilder &builder,
+                             IsDeadEnd_t isDeadEnd = IsntDeadEnd) {
       auto getArgToDestroy = [&](SILValue argValue) -> SILValue {
         // A MoveOnlyWrapperToCopyableValueInst may produce a trivial value. Be
         // careful not to emit an extra destroy of the original.
@@ -1046,11 +1147,10 @@ static SILValue tryRewriteToPartialApplyStack(
           builder.createEndBorrow(newPA->getLoc(), argBorrow);
         }
 
-        // Unlike regular on-stack closures at-most-once don't borrow
-        // their non-trivially destroyable Copyable captures because they always
-        // have a destructor and so no separate cleanup for such values in
-        // necessary.
-        if (newPA->hasCalledAtMostOnceSemantics() && !argBorrow &&
+        // A noncopyable closure's context owns the values that the closure
+        // consumes, and its destructor destroys them if the closure isn't
+        // called, so they need no separate cleanup.
+        if (newPA->isNoncopyable() && !argBorrow &&
             !argValue->getType().isAddress())
           return SILValue();
 
@@ -1062,11 +1162,11 @@ static SILValue tryRewriteToPartialApplyStack(
         return borrowedOriginals.count(argValue) ? SILValue() : argValue;
       };
       insertDestroyOfCapturedArguments(newPA, builder, getArgToDestroy,
-                                       newPA->getLoc());
+                                       newPA->getLoc(), isDeadEnd);
     };
 
-    // `try_apply` is a terminator: an at-most-once closure consumed as
-    // the callee of a throwing call ends its lifetime at the call itself, but
+    // `try_apply` is a terminator: a closure whose call consumes it, used as
+    // the callee of a throwing call, ends its lifetime at the call itself, but
     // there is no "next instruction in the same block" to insert after. The
     // consuming callee operand is spent before either successor runs, so the
     // cleanup has to be duplicated at the start of both.
@@ -1079,8 +1179,20 @@ static SILValue tryRewriteToPartialApplyStack(
       continue;
     }
 
+    // A closure destroyed on a dead-end path may outlive the scopes its
+    // captures depend on: a destroy_value [dead_end] is not a use, so
+    // LifetimeDependenceScopeFixup may end a lifetime-dependent capture's
+    // borrow scope before it. Hoist the destroy to just after the closure's
+    // last use in the block so that the captures' cleanups below stay within
+    // those scopes (rdar://190239363).
+    auto isDeadEnd = IsntDeadEnd;
+    if (auto *dvi = dyn_cast<DestroyValueInst>(destroy)) {
+      isDeadEnd = dvi->isDeadEnd();
+      if (isDeadEnd)
+        hoistDeadEndDestroy(dvi);
+    }
     SILBuilderWithScope builder(std::next(destroy->getIterator()));
-    insertCleanup(builder);
+    insertCleanup(builder, isDeadEnd);
   }
   /* DEBUG
   llvm::errs() << "=== function after conversion to stack partial_apply of\n";
@@ -1165,10 +1277,10 @@ static bool tryExtendLifetimeToLastUse(
     return true;
   }
 
-  // Prevent a copy of the closure below because they have owned convention
-  // and are forwarded through the escape -> no-escape conversion into the
-  // callee that consumed the value.
-  if (cvt->getType().hasCalledAtMostOnceSemantics())
+  // Prevent a copy of a noncopyable closure below because it is forwarded
+  // through the escape -> no-escape conversion into the callee that consumes
+  // the value.
+  if (cvt->getType().castTo<SILFunctionType>()->isNoncopyable())
     return false;
 
   // Insert a copy at the convert_escape_to_noescape [not_guaranteed] and
@@ -1286,8 +1398,7 @@ static bool trySwitchEnumPeephole(ConvertEscapeToNoEscapeInst *cvt) {
     SILInstruction *lastDestroy = nullptr;
     for (auto *use : diamondSucc2->getArgument(0)->getUses()) {
       SILInstruction *user = use->getUser();
-      if (isa<ReleaseValueInst>(user) || isa<StrongReleaseInst>(user) ||
-          isa<DestroyValueInst>(user)) {
+      if (isa<DestroyValueInst>(user)) {
         if (lastDestroy)
           return nullptr;
         lastDestroy = user;
@@ -1343,8 +1454,7 @@ static SILInstruction *getOnlyDestroy(CopyBlockWithoutEscapingInst *cb) {
     if (onlyDestroy)
       return nullptr;
 
-    if (isa<DestroyValueInst>(inst) || isa<ReleaseValueInst>(inst) ||
-        isa<StrongReleaseInst>(inst)) {
+    if (isa<DestroyValueInst>(inst)) {
       onlyDestroy = inst;
       continue;
     }
@@ -1488,9 +1598,7 @@ static bool fixupCopyBlockWithoutEscaping(CopyBlockWithoutEscapingInst *cb,
 
   SmallVector<SILPhiArgument *, 8> insertedPhis;
   SILSSAUpdater updater(&insertedPhis);
-  updater.initialize(&fn, optionalEscapingClosureTy,
-                     fn.hasOwnership() ? OwnershipKind::Owned
-                                       : OwnershipKind::None);
+  updater.initialize(&fn, optionalEscapingClosureTy, OwnershipKind::Owned);
 
   // Create the Optional.none as the beginning available value.
   SILValue entryBlockOptionalNone;
@@ -1598,13 +1706,13 @@ static bool fixupClosureLifetimes(SILFunction &fn,
       if (!cvt)
         continue;
 
-      // at-most-once has owned convention so it's always lifetime
-      // guaranteed due to owned convention, but that only means no extra
-      // `destroy_value`. Stack promotion should still be attempted were call
-      // that takes it is a lifetime ending use.
-      bool hasCalledAtMostOnceSemantics =
-          cvt->getType().hasCalledAtMostOnceSemantics();
-      if (cvt->isLifetimeGuaranteed() && !hasCalledAtMostOnceSemantics)
+      // A noncopyable conversion forwards its operand so it's always lifetime
+      // guaranteed, but that only means no extra `destroy_value`. Stack
+      // promotion should still be attempted were call that takes it is a
+      // lifetime ending use.
+      bool isNoncopyable =
+          cvt->getType().castTo<SILFunctionType>()->isNoncopyable();
+      if (cvt->isLifetimeGuaranteed() && !isNoncopyable)
         continue;
 
       // First try to peephole a known pattern.
@@ -1624,9 +1732,9 @@ static bool fixupClosureLifetimes(SILFunction &fn,
         continue;
       }
 
-      // An at-most-once conversion's ownership is already fully
+      // A noncopyable conversion's ownership is already fully
       // accounted for even when on-stack promotion above didn't apply.
-      if (hasCalledAtMostOnceSemantics) {
+      if (isNoncopyable) {
         assert(cvt->isLifetimeGuaranteed());
         continue;
       }
@@ -1655,6 +1763,12 @@ class ClosureLifetimeFixup : public SILFunctionTransform {
     // Don't rerun diagnostics on deserialized functions.
     if (getFunction()->wasDeserializedCanonical())
       return;
+
+    // SILGen only emits OSSA, but raw SIL parsed from .sil files can contain
+    // non-OSSA functions which still go through the mandatory pipeline.
+    if (!getFunction()->hasOwnership()) {
+      return;
+    }
 
     // Fixup convert_escape_to_noescape [not_guaranteed] and
     // copy_block_without_escaping instructions.

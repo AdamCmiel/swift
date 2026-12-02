@@ -399,6 +399,34 @@ public:
   }
   void checkSILInstruction(SILInstruction *I) {}
 };
+
+/// Information about the computed C array projection, if any, attached to a
+/// given stored property.
+struct CArrayProjectionInfo {
+  VarDecl *computedProperty;
+  CArrayProjection storedProjection;
+  CArrayProjection computedProjection;
+  Decl *computedCounterpart;
+
+  static std::optional<CArrayProjectionInfo>
+  forStoredProperty(VarDecl *property) {
+    auto *attr = property->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!attr)
+      return std::nullopt;
+    
+    auto *modern = dyn_cast_or_null<VarDecl>(attr->getCounterpart());
+    if (!modern)
+      return std::nullopt;
+
+    auto *modernAttr = modern->getAttrs().getAttribute<CArrayProjectionAttr>();
+    if (!modernAttr)
+      return std::nullopt;
+
+    return CArrayProjectionInfo{modern, attr->getProjection(),
+                                modernAttr->getProjection(),
+                                modernAttr->getCounterpart()};
+  }
+};
 } // end anonymous namespace
 
 namespace {
@@ -507,23 +535,40 @@ void verifyKeyPathComponent(SILModule &M,
               "property");
     }
 
-    auto fieldTy = baseTy->getTypeOfMember(property)
-                         ->getReferenceStorageReferent()
-                         ->getCanonicalType();
-    require(getTypeInExpansionContext(fieldTy) ==
-                getTypeInExpansionContext(componentTy),
-            "property decl should be a member of the base with the same type "
-            "as the component");
     require(property->hasStorage(), "property must be stored");
     require(!checkResilience(property, M.getSwiftModule(),
                              expansion, serializedKind),
             "cannot access storage of resilient property");
-    auto propertyTy =
-        loweredBaseTy.getFieldType(property, M, typeExpansionContext);
-    require(propertyTy.getObjectType()
-              == loweredComponentTy.getObjectType(),
-            "component type should match the maximal abstraction of the "
-            "formal type");
+
+    // Modern C array projections use a `stored_property` component with
+    // the legacy projection in `getStoredPropertyDecl()`, but the modern
+    // projection's type in `getComponentTy()`.
+    auto cArrayInfo = CArrayProjectionInfo::forStoredProperty(property);
+    if (cArrayInfo && baseTy->getTypeOfMember(cArrayInfo->computedProperty)
+                          ->getCanonicalType() == componentTy) {
+      require(cArrayInfo->storedProjection != CArrayProjection::Modern,
+              "stored property must not be a modern C array projection");
+      require(cArrayInfo->computedProjection == CArrayProjection::Modern,
+              "computed property must be a modern C array projection");
+      require(cArrayInfo->computedCounterpart == property,
+              "C array counterpart relationship must be reciprocal");
+      require(!cArrayInfo->computedProperty->hasStorage(),
+              "modern projection of a C array must not be stored");
+    } else {
+      auto fieldTy = baseTy->getTypeOfMember(property)
+                           ->getReferenceStorageReferent()
+                           ->getCanonicalType();
+      require(getTypeInExpansionContext(fieldTy) ==
+                  getTypeInExpansionContext(componentTy),
+              "property decl should be a member of the base with the same "
+              "type as the component");
+      auto propertyTy =
+          loweredBaseTy.getFieldType(property, M, typeExpansionContext);
+      require(propertyTy.getObjectType()
+                == loweredComponentTy.getObjectType(),
+              "component type should match the maximal abstraction of the "
+              "formal type");
+    }
     break;
   }
     
@@ -1174,15 +1219,11 @@ private:
   VerifierErrorEmitter ErrorEmitter;
   std::unique_ptr<DominanceInfo> LocalDominance = nullptr;
 
-  /// TODO: LifetimeCompletion: Remove.
-  std::shared_ptr<DeadEndBlocks> DEBlocks;
-
   /// Blocks without function exiting paths.
   ///
   /// Used to verify extend_lifetime instructions.
   ///
-  /// TODO: LifetimeCompletion: shared_ptr -> unique_ptr
-  std::shared_ptr<DeadEndBlocks> deadEndBlocks;
+  std::unique_ptr<DeadEndBlocks> deadEndBlocks;
 
   /// A cache of the isOperandInValueUse check. When we process an operand, we
   /// fix this for each of its uses.
@@ -1217,10 +1258,6 @@ private:
   SILVerifier(const SILVerifier&) = delete;
   void operator=(const SILVerifier&) = delete;
 public:
-  bool isSILOwnershipEnabled() const {
-    return F.getModule().getOptions().VerifySILOwnership;
-  }
-
   void _require(bool condition, const Twine &complaint,
                 llvm::function_ref<void(SILPrintContext &)> extraContext
                   = nullptr) {
@@ -1370,11 +1407,9 @@ public:
   }
 
   DeadEndBlocks &getDeadEndBlocks() {
-    if (DEBlocks) {
-      deadEndBlocks = DEBlocks;
-    } else {
+    if (!deadEndBlocks) {
       deadEndBlocks =
-          std::make_shared<DeadEndBlocks>(const_cast<SILFunction *>(&F));
+          std::make_unique<DeadEndBlocks>(const_cast<SILFunction *>(&F));
     }
     return *deadEndBlocks;
   }
@@ -1569,20 +1604,26 @@ public:
   }
 
   void checkValueBaseOwnership(ValueBase *V) {
-    // If ownership is not enabled, bail.
-    if (!isSILOwnershipEnabled())
-      return;
-
     SILFunction *F = V->getFunction();
     assert(F && "Expected value base with parent function");
-    // If we do not have qualified ownership, then do not verify value base
-    // ownership.
+    // Note that linear lifetimes of values with ownership are checked in
+    // Verification.swift.
     if (!F->hasOwnership()) {
       require(SILValue(V)->getOwnershipKind() == OwnershipKind::None,
               "Once ownership is gone, all values should have none ownership");
-      return;
     }
-    SILValue(V).verifyOwnership(DEBlocks.get());
+  }
+
+  void checkType(SILType silTy) {
+    // Make sure we don't have any types that should be eliminated by the
+    // type-checker.
+    auto ty = silTy.getASTType();
+    require(!ty->hasPlaceholder(), "placeholders should not appear in SIL");
+    require(!ty->hasUnboundGenericType(),
+            "unbound generics should not appear in SIL");
+    require(!ty->hasTypeVariableOrHole(),
+            "solver-allocated types should not appear in SIL");
+    require(!ty->hasJoinOrMeet(), "join and meets should not appear in SIL");
   }
 
   void checkSILInstruction(SILInstruction *I) {
@@ -1603,6 +1644,8 @@ public:
 
     // Verify that all of our uses are in this function.
     for (auto result : I->getResults()) {
+      // Verify the result types.
+      checkType(result->getType());
       for (Operand *use : result->getUses()) {
         auto user = use->getUser();
         require(user, "instruction user is null?");
@@ -1820,17 +1863,19 @@ public:
 
     SILType DebugVarTy = *varInfo->Type;
 
-    auto *debugScope = inst->getDebugScope();
+    auto *varScope = varInfo->Scope;
+    require(varScope->getParentFunction() == inst->getFunction(),
+            "debug variable scope belongs to a different function");
     if (varInfo->ArgNo)
       require(!varInfo->Name.empty(), "function argument without a name");
 
     // Check that there is at most one debug variable defined for each argument
-    // slot if our debug scope is not an inlined call site.
+    // slot if the variable's scope is not an inlined call site.
     //
     // This catches SIL transformations that accidentally remove inline
     // information (stored in the SILDebugScope) from debug-variable-carrying
     // instructions.
-    if (debugScope && !debugScope->InlinedCallSite)
+    if (!varScope->InlinedCallSite)
       if (unsigned argNum = varInfo->ArgNo) {
         // It is a function argument.
         if (argNum < DebugVars.size() && !DebugVars[argNum].first.empty()) {
@@ -1856,12 +1901,6 @@ public:
         DebugVars[argNum] = {varInfo->Name, DebugVarTy};
       }
 
-    // Check the (auxiliary) debug variable scope
-    if (const SILDebugScope *VarDS = varInfo->Scope)
-      require(VarDS->getInlinedFunction() == debugScope->getInlinedFunction(),
-              "Scope of the debug variable should have the same parent function"
-              " as that of instruction.");
-
     // Check that every var info with the same name, scope and location, refer
     // to a variable of the same type
     llvm::StringRef UniqueName = VarNames.insert(varInfo->Name).first->getKey();
@@ -1869,8 +1908,7 @@ public:
       varInfo->Loc = inst->getLoc();
     if (!varInfo->Loc)
       varInfo->Loc = SILLocation::invalid();
-    VarID Key(varInfo->Scope ? varInfo->Scope : debugScope,
-              UniqueName, *varInfo->Loc);
+    VarID Key(varScope, UniqueName, *varInfo->Loc);
     auto CachedVar = DebugVarTypes.insert({Key, DebugVarTy});
     if (!CachedVar.second) {
       auto lhs = CachedVar.first->second.removingMoveOnlyWrapper();
@@ -2049,22 +2087,22 @@ public:
       return checkLegalSILType(F, objectType, I);
     }
 
-    // Function values with execution semantics have a context. Thin
-    // functions, including closure bodies and thunks, never have execution
-    // semantics themselves; `partial_apply` or `thin_to_thick_function` adds
-    // them to the value. Calling an escaping value with execution semantics
-    // consumes its context; only a non-escaping one, such as a stack-promoted
-    // closure, can be `@callee_guaranteed`.
+    // Noncopyable function values have a context. Thin functions, including
+    // closure bodies and thunks, are never noncopyable themselves;
+    // `partial_apply` or `thin_to_thick_function` makes the value
+    // noncopyable. Calling an escaping value whose call consumes it consumes
+    // its context; only a non-escaping one, such as a stack-promoted closure,
+    // can be `@callee_guaranteed`.
     if (auto fnTy = dyn_cast<SILFunctionType>(rvalueType)) {
-      if (fnTy->hasCalledAtMostOnceSemantics()) {
+      if (fnTy->isNoncopyable())
         require(fnTy->getRepresentation() ==
                     SILFunctionTypeRepresentation::Thick,
-                "function types with execution semantics must be thick");
+                "noncopyable function types must be thick");
+      if (fnTy->isCallConsuming())
         require(fnTy->isNoEscape() || fnTy->getCalleeConvention() ==
                                           ParameterConvention::Direct_Owned,
-                "escaping function types with execution semantics must be "
+                "escaping function types whose call consumes them must be "
                 "@callee_owned");
-      }
     }
 
     // Metatypes should have explicit representations.
@@ -2111,9 +2149,6 @@ public:
 
     verifyLocalArchetype(AI, AI->getElementType().getASTType());
 
-    require(!AI->isVarInfoInvalidated() || !bool(AI->getVarInfo()),
-            "AllocStack Var Info should be None if invalidated");
-
     checkAddressWalkerCanVisitAllTransitiveUses(AI);
 
     // There used to be a check if all uses of ASI are inside the alloc-dealloc
@@ -2143,6 +2178,36 @@ public:
       verifyLocalArchetype(ARI, Types[Idx].getASTType());
       require(Counts[Idx].get()->getType().is<BuiltinIntegerType>(),
               "count needs integer type");
+    }
+    checkTailAllocatedAttr(ARI->getType(), ARI->getTailAllocatedTypes());
+  }
+
+  /// Both the allocation and the deallocation of a class with
+  /// @_tailAllocated must use the attribute's element types, so that they
+  /// pass the same size and type ID.
+  void checkTailAllocatedAttr(SILType classType, ArrayRef<SILType> Types) {
+    auto *classDecl = classType.getClassDecl();
+    if (Types.empty() || !classDecl)
+      return;
+    auto [attr, owner] = classDecl->getTailAllocatedAttr();
+    if (!attr)
+      return;
+    auto attrTypes = attr->getResolvedTypes(owner);
+    if (llvm::any_of(attrTypes, [](Type type) { return type->hasError(); }))
+      return;
+    require(Types.size() == attrTypes.size(),
+            "tail elements must be the @_tailAllocated element types");
+    auto ownerType = classType.getASTType()->getSuperclassForDecl(owner);
+    auto subs = ownerType->getContextSubstitutionMap();
+    // Lowered with the owner's generic abstraction, like a stored property
+    // (SILGen lowers them so for both the allocation and the deallocation).
+    auto sig = owner->getGenericSignature().getCanonicalSignature();
+    for (unsigned Idx = 0, End = Types.size(); Idx != End; ++Idx) {
+      auto expected = F.getLoweredType(
+          Lowering::AbstractionPattern(sig, attrTypes[Idx]->getCanonicalType()),
+          attrTypes[Idx].subst(subs));
+      require(Types[Idx].getASTType() == expected.getASTType(),
+              "tail elements must be the @_tailAllocated element types");
     }
   }
 
@@ -2175,7 +2240,7 @@ public:
     auto fnTy = requireObjectType(SILFunctionType, calleeTy, "callee operand");
 
     // If there are substitutions, verify them and apply them to the callee.
-    if (!subs.hasAnySubstitutableParams()) {
+    if (!subs.isEffectivelyGeneric()) {
       require(!fnTy->isPolymorphic(),
               "callee of apply without substitutions must not be polymorphic");
       return fnTy;
@@ -2567,21 +2632,39 @@ public:
           substConv.getSILArgumentType(argIdx, F.getTypeExpansionContext()),
           "applied argument types do not match suffix of function type's "
           "inputs");
-      // Only an exactly-once closure can capture an exactly-once value. The
-      // move checker diagnoses consumption of a value that is captured by
-      // address instead.
+      // Only a nondeinitable closure can capture a nondeinitable function
+      // value. The move checker diagnoses consumption of a value that is
+      // captured by address instead.
+      //
+      // A closure that only borrows its capture doesn't take ownership of
+      // it either. That is an on-stack closure with a guaranteed capture, or,
+      // in raw SIL, a nonescaping closure with a guaranteed capture, which
+      // ClosureLifetimeFixup usually turns into an on-stack closure. When it
+      // can't, the move checker rejects the closure as an escaping capture of
+      // a borrowed value, and this check applies again in canonical SIL.
       if (auto argFnTy = p.value()->getType().getAs<SILFunctionType>()) {
-        require(p.value()->getType().isAddress() ||
-                    !argFnTy->isCalledOnce() ||
-                    PAI->getFunctionType()->isCalledOnce(),
-                "only an exactly-once closure can capture an exactly-once "
-                "value");
+        auto isNonEscapingInRawSIL = [&] {
+          if (F.getFunctionStage() != SILStage::Raw)
+            return false;
+          return llvm::all_of(PAI->getUses(), [](Operand *use) {
+            return isa<ConvertEscapeToNoEscapeInst, DestroyValueInst,
+                       DebugValueInst>(use->getUser());
+          });
+        };
+        bool isBorrowedCapture = substConv.getSILArgumentConvention(argIdx)
+                                     .isGuaranteedConventionInCaller() &&
+                                 (PAI->isOnStack() || isNonEscapingInRawSIL());
+        require(
+            p.value()->getType().isAddress() || !argFnTy->isNondeinitable() ||
+                PAI->getFunctionType()->isNondeinitable() || isBorrowedCapture,
+            "only a nondeinitable closure can capture a nondeinitable "
+            "function value");
       }
       if (PAI->isOnStack()) {
-        // An at-most-once closure is allowed to have consuming captures
+        // A noncopyable closure is allowed to have consuming captures
         // and it always has a destructor (even when a closure is
         // non-escaping) which is responsible for destroying them.
-        require(PAI->hasCalledAtMostOnceSemantics() ||
+        require(PAI->isNoncopyable() ||
                     !substConv.getSILArgumentConvention(argIdx)
                          .isOwnedConventionInCaller(),
                 "on-stack closures do not support owned arguments");
@@ -2816,10 +2899,18 @@ public:
                                       "result of createAsyncTask");
       bool haveSending =
           F.getASTContext().LangOpts.hasFeature(Feature::SendingArgsAndResults);
-      auto expectedExtInfo = SILExtInfoBuilder()
-                                 .withAsync(true)
-                                 .withSendable(!haveSending)
-                                 .build();
+      // The operation may be a synchronous function.
+      bool hasSyncOperation = !fnType->isAsync();
+      require(!hasSyncOperation || !BI->getSubstitutions(),
+              "a createAsyncTask whose operation is synchronous must be "
+              "discarding and have no result type");
+      require(!hasSyncOperation || !fnType->hasErrorResult(),
+              "the synchronous operation of a createAsyncTask cannot throw");
+      auto expectedExtInfo =
+          SILExtInfoBuilder()
+              .withAsync(!hasSyncOperation)
+              .withSendable(!haveSending)
+              .build();
       require(fnType->getExtInfo().isEqualTo(expectedExtInfo, /*clang types*/true),
               "function argument to createAsyncTask has incorrect ext info");
       // FIXME: it'd be better if we took a consuming closure here
@@ -2846,11 +2937,12 @@ public:
       // and non-discarding tasks so that we can't get this wrong?
       // If we generalize this to allow an arbitrary error type,
       // handle that here.
-      require(fnType->hasErrorResult() &&
+      require(hasSyncOperation ||
+              (fnType->hasErrorResult() &&
               fnType->getErrorResult().getConvention()
                 == ResultConvention::Owned &&
               fnType->getErrorResult().getInterfaceType()
-                == F.getASTContext().getErrorExistentialType(),
+                == F.getASTContext().getErrorExistentialType()),
               "function argument to createAsyncTask has wrong error convention");
     }
 
@@ -3072,11 +3164,15 @@ public:
     require(LBI->getType().isObject(), "Result of load must be an object");
     require(LBI->getType().isLoadableOrOpaque(*LBI->getFunction()),
             "Load must have a loadable type");
-    require(LBI->getOperand()->getType().isAddress(),
+    require(LBI->getAddress()->getType().isAddress(),
             "Load operand must be an address");
-    requireSameType(LBI->getOperand()->getType().getObjectType(),
+    requireSameType(LBI->getAddress()->getType().getObjectType(),
                     LBI->getType(),
                     "Load operand type and result type mismatch");
+    if (LBI->hasValueHint()) {
+      requireSameType(LBI->getValueHint()->getType(), LBI->getType(),
+                      "Load value-hint type and result type mismatch");
+    }
     require(F.getFunctionStage() == SILStage::Raw || !LBI->isUnchecked(),
             "load_borrow's unchecked bit is on");
   }
@@ -4236,6 +4332,16 @@ public:
 
     require(!checkResilience(cd, F),
             "cannot directly deallocate resilient class");
+
+    for (auto &Count : DI->getTailAllocatedCounts())
+      require(Count.get()->getType().is<BuiltinIntegerType>(),
+              "count needs integer type");
+    if (cd->getTailAllocatedAttr().first)
+      require(DI->getNumTailTypes() != 0,
+              "dealloc_ref of a class with @_tailAllocated must name its tail "
+              "elements");
+    checkTailAllocatedAttr(DI->getOperand()->getType(),
+                           DI->getTailAllocatedTypes());
   }
   void checkDeallocPartialRefInst(DeallocPartialRefInst *DPRI) {
     require(DPRI->getInstance()->getType().isObject(),
@@ -5737,6 +5843,53 @@ public:
                     "bridge_object_to_word must produce a Word");
   }
 
+  void checkValueToAddressInst(ValueToAddressInst *VAI) {
+    require(!F.hasLoweredAddresses(),
+            "value_to_address is only valid in opaque values");
+
+    auto isVariable = [](SILValue value) {
+      if (auto *arg = dyn_cast<SILFunctionArgument>(value))
+        return arg->getArgumentConvention().isIndirectConvention();
+      if (auto *borrow = dyn_cast<BeginBorrowInst>(value))
+        return bool(borrow->isFromVarDecl());
+      if (auto *move = dyn_cast<MoveValueInst>(value))
+        return bool(move->isFromVarDecl());
+      if (auto *apply = dyn_cast<ApplyInst>(value)) {
+        // Before AddressLowering, the conventions don't report a
+        // @guaranteed_address result as an address, so look at the callee type.
+        auto results = apply->getSubstCalleeType()->getResults();
+        return results.size() == 1 && results[0].getConvention() ==
+                                          ResultConvention::GuaranteedAddress;
+      }
+      if (isa_and_nonnull<BeginApplyInst>(value->getDefiningInstruction()))
+        return value->getOwnershipKind() == OwnershipKind::Guaranteed;
+      return false;
+    };
+    SILValue root = VAI->getOperand();
+    // The operand may be behind a nested borrow. A temporary has no
+    // stable address.
+    while (!isVariable(root)) {
+      auto *borrow = dyn_cast<BeginBorrowInst>(root);
+      if (!borrow)
+        break;
+      root = borrow->getOperand();
+    }
+    require(isVariable(root),
+            "value_to_address operand must be an indirect argument, a "
+            "[var_decl] move_value or begin_borrow, a borrow accessor result, "
+            "or a guaranteed coroutine yield");
+
+    // AddressLowering resolves the address of a loadable value only for a
+    // guaranteed indirect argument, whose address is the argument itself.
+    if (!VAI->getOperand()->getType().isAddressOnly(F)) {
+      auto *arg = dyn_cast<SILFunctionArgument>(VAI->getOperand());
+      require(arg && arg->getArgumentConvention() ==
+                         SILArgumentConvention::Indirect_In_Guaranteed,
+              "value_to_address of a loadable value must be a guaranteed "
+              "indirect argument");
+    }
+  }
+
   void checkConvertFunctionInst(ConvertFunctionInst *ICI) {
     auto opTI = requireObjectType(SILFunctionType, ICI->getOperand(),
                                   "convert_function operand");
@@ -5748,11 +5901,11 @@ public:
         opTI, resTI, "convert_function cannot change function ABI",
         *ICI->getFunction());
 
-    if (ICI->withoutActuallyDiscarding()) {
+    if (ICI->withoutActuallyDeiniting()) {
       require(opTI->isCalledOnce() &&
                   resTI->getExecutionSemantics() ==
                       std::optional(ExecutionSemantics::AtMostOnce),
-              "convert_function [without_actually_discarding] must convert an "
+              "convert_function [without_actually_deiniting] must convert an "
               "exactly-once function to an at-most-once function");
       return;
     }
@@ -5760,8 +5913,11 @@ public:
     require(canConvertExecutionSemantics(opTI->getExecutionSemantics(),
                                          resTI->getExecutionSemantics()),
             "convert_function cannot drop execution semantics");
-    require(!resTI->isCalledOnce() || opTI->isCalledOnce(),
-            "convert_function cannot form an exactly-once value; a thunk "
+    require(!resTI->isNoncopyable() || opTI->isNoncopyable(),
+            "convert_function cannot form a noncopyable value; a thunk must "
+            "form it");
+    require(!resTI->isNondeinitable() || opTI->isNondeinitable(),
+            "convert_function cannot form a nondeinitable value; a thunk "
             "must form it");
   }
 
@@ -5789,6 +5945,8 @@ public:
         opTI, resTI->getWithExtInfo(resTI->getExtInfo().withNoEscape(false)),
         "convert_escape_to_noescape cannot change function ABI",
         *ICI->getFunction());
+    require(opTI->getExecutionSemantics() == resTI->getExecutionSemantics(),
+            "convert_escape_to_noescape cannot change execution semantics");
 
     // After mandatory passes convert_escape_to_noescape should not have the
     // '[not_guaranteed]' or '[escaped]' attributes.
@@ -5833,10 +5991,24 @@ public:
     // function argument or Builtin.Borrow.
     if (F.getFunctionStage() >= SILStage::Canonical &&
         functionResultType.isAddress()) {
-      auto base = AccessBase::compute(RI->getOperand());
-      auto root = base ? base.isReference() ? base.getOwnershipReferenceRoot()
-                                            : base.getBaseAddress()
-                       : SILValue();
+      SILValue root;
+      SILValue address = RI->getOperand();
+      while (true) {
+        auto base = AccessBase::compute(address);
+        root = base ? base.isReference() ? base.getOwnershipReferenceRoot()
+                                         : base.getBaseAddress()
+                    : SILValue();
+        // The address result of an accessor with an address self is derived
+        // from self.
+        auto *apply = dyn_cast_or_null<ApplyInst>(root);
+        auto *selfOp = apply
+            ? apply->getSelfAddressOfAddressBorrowMutateAccessorResult()
+            : nullptr;
+        if (!selfOp) {
+          break;
+        }
+        address = selfOp->get();
+      }
       require(!root || !root->getType().isAddress() ||
                   isa<SILFunctionArgument>(root) ||
                   (isa<ApplyInst>(root) &&
@@ -6054,7 +6226,7 @@ public:
         require(!dest->getArguments()[0]->getType().isAddress(),
                 "switch_enum destination bbarg type must not be an address");
       }
-      if (!isSILOwnershipEnabled() || !F.hasOwnership()) {
+      if (!F.hasOwnership()) {
         // In non-OSSA, the destBB can optionally ignore the payload.
         require(dest->getArguments().empty()
                     || dest->getArguments().size() == 1,
@@ -6081,7 +6253,7 @@ public:
       return;
     }
     auto *defaultBB = switchEnum->getDefaultBB();
-    if (!isSILOwnershipEnabled() || !F.hasOwnership()) {
+    if (!F.hasOwnership()) {
       require(switchEnum->getDefaultBB()->args_empty(),
               "switch_enum default destination must take no arguments");
       return;
@@ -6615,18 +6787,44 @@ public:
   }
   
   void checkAwaitAsyncContinuationInst(AwaitAsyncContinuationInst *AACI) {
-    // The operand must be a GetAsyncContinuation* instruction.
+    // The operand may either be a GetAsyncContinuation* or a
+    // `getSplitContinuationAddr` builtin, which binds a continuation created
+    // elsewhere to this function. The latter form always delivers the value into a
+    // resume buffer, so it behaves as the address form, and its throwing-ness
+    // is carried by the presence of an error successor rather than by the
+    // instruction.
+    auto *splitGet = dyn_cast<BuiltinInst>(AACI->getOperand());
+    if (splitGet &&
+        splitGet->getBuiltinInfo().ID !=
+            BuiltinValueKind::GetSplitContinuationAddr)
+      splitGet = nullptr;
     auto cont = dyn_cast<GetAsyncContinuationInstBase>(AACI->getOperand());
-    require(cont, "can only await the result of a get_async_continuation instruction");
-    bool isAddressForm = isa<GetAsyncContinuationAddrInst>(cont);
+    require(cont || splitGet,
+            "can only await the result of a get_async_continuation instruction "
+            "or of a getSplitContinuationAddr builtin");
+    bool isAddressForm = splitGet || isa<GetAsyncContinuationAddrInst>(cont);
 
-    auto &C = cont->getType().getASTContext();
-    
+    auto &C = AACI->getFunction()->getASTContext();
+
+    if (splitGet) {
+      require(splitGet->getArguments().size() == 2,
+              "getSplitContinuationAddr takes two operands");
+      require(splitGet->getArguments()[0]->getType()
+                  .is<BuiltinRawUnsafeContinuationType>(),
+              "getSplitContinuationAddr's first operand must be a "
+              "Builtin.RawUnsafeContinuation");
+      require(splitGet->getArguments()[1]->getType().isAddress(),
+              "getSplitContinuationAddr's resume buffer must be an address");
+    }
+
     // The shape of the successors depends on the continuation instruction being
     // awaited.
-    require((bool)AACI->getErrorBB() == cont->throws(),
-            "must have an error successor if and only if the continuation is throwing");
-    if (cont->throws()) {
+    if (cont) {
+      require((bool)AACI->getErrorBB() == cont->throws(),
+              "must have an error successor if and only if the continuation is throwing");
+    }
+    bool throws = splitGet ? (bool)AACI->getErrorBB() : cont->throws();
+    if (throws) {
       require(AACI->getErrorBB()->getNumArguments() == 1,
               "error successor must take one argument");
       auto arg = AACI->getErrorBB()->getArgument(0);
@@ -6642,7 +6840,7 @@ public:
     }
     if (isAddressForm) {
       require(AACI->getResumeBB()->getNumArguments() == 0,
-              "resume successor must take no arguments for get_async_continuation_addr");
+              "resume successor must take no arguments for the address form");
     } else {
       require(AACI->getResumeBB()->getNumArguments() == 1,
               "resume successor must take one argument for get_async_continuation");
@@ -7118,6 +7316,7 @@ public:
                          case ParameterConvention::Pack_Inout:
                            return true;
                          }
+                         llvm_unreachable("covered switch");
                        }),
             "entry point address argument must have an indirect calling "
             "convention");
@@ -7235,8 +7434,8 @@ public:
   }
 
   void checkUncheckedOwnershipInst(UncheckedOwnershipInst *uoi) {
-    require(F.getFunctionStage() == SILStage::Raw,
-            "unchecked_ownership is valid only in raw SIL");
+    require(F.hasOwnership(),
+            "unchecked_ownership is valid only in OSSA");
   }
 
   void checkAllocPackMetadataInst(AllocPackMetadataInst *apmi) {
@@ -7672,6 +7871,15 @@ public:
         }
       }
 
+      if (F->hasUnresolvedLifetimes()) {
+        require(F->isDefinition(),
+                "only a function definition can have unresolved lifetimes");
+        require(F->hasOwnership(),
+                "a function with unresolved lifetimes must be in OSSA");
+        require(F->getFunctionStage() == SILStage::Raw,
+                "a function with unresolved lifetimes must be in raw SIL");
+      }
+
       if (F->isExternalDeclaration()) {
         if (F->hasForeignBody())
           return;
@@ -7690,9 +7898,7 @@ public:
 
       // Make sure that our SILFunction only has context generic params if our
       // SILFunctionType is non-polymorphic.
-      if (F->getGenericEnvironment() &&
-          !F->getGenericEnvironment()->getGenericSignature()
-              ->areAllParamsConcrete()) {
+      if (F->getGenericSignature().isEffectivelyGeneric()) {
         require(FTy->isPolymorphic(),
                 "non-generic function definitions cannot have a "
                 "generic environment");
@@ -7716,7 +7922,7 @@ public:
     visitSILBasicBlocks(F);
 
     if (F->hasOwnership() && F->shouldVerifyOwnership() &&
-        !mod.getASTContext().hadError()) {
+        !F->hasUnresolvedLifetimes() && !mod.getASTContext().hadError()) {
       F->verifyMemoryLifetime(calleeCache, &getDeadEndBlocks());
     }
 
@@ -7724,10 +7930,7 @@ public:
       verifyReducibleLoops(F);
   }
 
-  void verify(bool isCompleteOSSA) {
-    if (!isCompleteOSSA) {
-      DEBlocks = std::make_shared<DeadEndBlocks>(const_cast<SILFunction *>(&F));
-    }
+  void verify() {
     visitSILFunction(const_cast<SILFunction*>(&F));
   }
 
@@ -7787,7 +7990,7 @@ static bool verificationEnabled(const SILModule &M) {
 /// verify - Run the SIL verifier to make sure that the SILFunction follows
 /// invariants.
 void SILFunction::verify(CalleeCache *calleeCache, DominanceInfo *dominanceInfo,
-                         bool SingleFunction, bool isCompleteOSSA,
+                         bool SingleFunction,
                          bool checkLinearLifetime) const {
   if (!verificationEnabled(getModule()))
     return;
@@ -7801,7 +8004,7 @@ void SILFunction::verify(CalleeCache *calleeCache, DominanceInfo *dominanceInfo,
   // back trace when the verifier crashes.
   SILVerifier verifier(*this, calleeCache, dominanceInfo, SingleFunction,
                        checkLinearLifetime);
-  verifier.verify(isCompleteOSSA);
+  verifier.verify();
 }
 
 void SILFunction::verifyCriticalEdges() const {
@@ -8058,7 +8261,9 @@ void SILWitnessTable::verify(const SILModule &mod) const {
                SILFunctionTypeRepresentation::WitnessMethod &&
            "Witnesses must have witness_method representation.");
 
-    if (!mod.haveFunctionTypesBeenRewritten() &&
+    // Witnesses of a specialized witness table have a concrete self type and
+    // are therefore not ABI compatible with the requirement type.
+    if (!mod.haveFunctionTypesBeenRewritten() && !isSpecialized() &&
         !mod.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
       // Note the direction of the compatibility check: the witness
       // function must be compatible with being used as the requirement
@@ -8167,14 +8372,14 @@ void SILGlobalVariable::verify() const {
   }
 }
 
-void SILModule::verify(bool isCompleteOSSA, bool checkLinearLifetime) const {
+void SILModule::verify(bool checkLinearLifetime) const {
   CalleeCache calleeCache(*const_cast<SILModule *>(this));
-  verify(&calleeCache, isCompleteOSSA, checkLinearLifetime);
+  verify(&calleeCache, checkLinearLifetime);
 }
 
 /// Verify the module.
 void SILModule::verify(CalleeCache *calleeCache,
-                       bool isCompleteOSSA, bool checkLinearLifetime) const {
+                       bool checkLinearLifetime) const {
   if (!verificationEnabled(*this))
     return;
 
@@ -8188,7 +8393,7 @@ void SILModule::verify(CalleeCache *calleeCache,
       assert(false && "triggering standard assertion failure routine");
     }
     f.verify(calleeCache, /*dominanceInfo=*/nullptr, /*singleFunction*/ false,
-             isCompleteOSSA, checkLinearLifetime);
+             checkLinearLifetime);
   }
 
   // Check all globals.

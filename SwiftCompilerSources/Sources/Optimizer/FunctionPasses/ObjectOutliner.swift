@@ -174,7 +174,24 @@ private func getInitialization(of allocRef: AllocRefInstBase, ignore ignoreInst:
   //   store %0 to %3
   //   %4 = tuple_element_addr %2, 1
   //   store %1 to %4
-  let tailCount = numTailElements != 0 ? numTailElements * allocRef.numStoresPerTailElement : 0
+  let tailCount: Int
+  if numTailElements != 0 {
+    let (product, overflow) = numTailElements.multipliedReportingOverflow(by: allocRef.numStoresPerTailElement)
+    if overflow || numTailElements < 0 {
+      return nil
+    }
+    tailCount = product
+  } else {
+    tailCount = 0
+  }
+
+  // Each tail element (or tuple element) must be initialized by a separate store instruction.
+  // Bail out early if there cannot be enough instructions in the function. This avoids allocating a huge
+  // `tailStores` array for large constant tail counts, e.g. `alloc_ref [tail_elems $UInt8 * 4294967296]`.
+  if tailCount > 1024 && !allocRef.parentFunction.hasAtLeast(numInstructions: tailCount) {
+    return nil
+  }
+
   var tailStores = Array<StoreInst?>(repeating: nil, count: tailCount)
 
   if !findInitStores(of: allocRef, &fieldStores, &tailStores, ignore: ignoreInst, context) {
@@ -312,7 +329,8 @@ private func isValidUseOfObject(_ use: Operand) -> Bool {
        is StrongRetainInst,
        is StrongReleaseInst,
        is FixLifetimeInst,
-       is MarkDependenceAddrInst:
+       is MarkDependenceAddrInst,
+       is EndBorrowInst:
     return true
 
   case let mdi as MarkDependenceInst:
@@ -344,6 +362,7 @@ private func isValidUseOfObject(_ use: Operand) -> Bool {
        is UncheckedRefCastInst,
        is UpcastInst,
        is BeginDeallocRefInst,
+       is BeginBorrowInst,
        is RefTailAddrInst,
        is RefElementAddrInst:
     for instUse in (inst as! SingleValueInstruction).uses {
@@ -613,5 +632,18 @@ private extension GlobalValueInst {
   /// Assuming the global is an Array, returns the number of elements = tail elements.
   var numArrayElements: Int {
     (global.staticInitValue! as! ObjectInst).tailOperands.count
+  }
+}
+
+private extension Function {
+  func hasAtLeast(numInstructions: Int) -> Bool {
+    var count = 0
+    for _ in instructions {
+      count += 1
+      if count >= numInstructions {
+        return true
+      }
+    }
+    return false
   }
 }

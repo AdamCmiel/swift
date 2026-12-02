@@ -557,7 +557,8 @@ Type ASTBuilder::createFunctionType(
                               .withSending(flags.isSending());
 
     hasIsolatedParameter |= flags.isIsolated();
-    funcParams.push_back(AnyFunctionType::Param(type, label, parameterFlags));
+    funcParams.push_back(
+        AnyFunctionType::Param::bodyAccess(type, label, parameterFlags));
   }
 
   FunctionTypeRepresentation representation;
@@ -792,10 +793,14 @@ Type ASTBuilder::createImplFunctionType(
     representation = SILFunctionTypeRepresentation::ObjCMethod;
     break;
   case ImplFunctionRepresentation::WitnessMethod:
-    representation = SILFunctionTypeRepresentation::WitnessMethod;
-    break;
+    // The mangling doesn't record the protocol conformance that a
+    // witness_method function type requires.
+    return Type();
   case ImplFunctionRepresentation::Closure:
     representation = SILFunctionTypeRepresentation::Closure;
+    break;
+  case ImplFunctionRepresentation::COMMethod:
+    representation = SILFunctionTypeRepresentation::COMMethod;
     break;
   }
 

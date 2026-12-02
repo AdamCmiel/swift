@@ -722,26 +722,7 @@ public:
 
   void emit(SILGenFunction &SGF, CleanupLocation l,
             ForUnwind_t forUnwind) override {
-    auto addressableBuffer = SGF.getAddressableBufferInfo(vd);
-    if (!addressableBuffer) {
-      return;
-    }
-    
-    // Reflect the state of the variable's original cleanup.
-    CleanupState cleanupState = CleanupState::Active;
-    if (destroyVarHandle.isValid()) {
-      cleanupState = SGF.Cleanups.getCleanup(destroyVarHandle).getState();
-    }
-
-    if (auto *state = addressableBuffer->getState()) {
-      // The addressable buffer was already forced, so clean up now.
-      deallocateAddressable(SGF, l, *state, cleanupState);
-    } else {
-      // Remember this insert location in case we need to force the addressable
-      // buffer later.
-      SILInstruction *marker = SGF.B.createTuple(l, {});
-      addressableBuffer->cleanupPoints.push_back({marker, cleanupState});
-    }
+    SGF.emitLocalVariableAddressableBufferCleanup(l, vd, destroyVarHandle);
   }
 
   void dump(SILGenFunction &SGF) const override {
@@ -1325,6 +1306,11 @@ void EnumElementPatternInitialization::emitEnumMatch(
           // if the element value is loadable.
           assert((eltTL.isTrivial(&SGF.F) || mv.hasCleanup()) &&
                  "must be able to consume value");
+          // Binding the payload of a ~C enum in a consuming switch
+	  // must consume the entire enum so that all other cases'
+	  // payloads are no longer live.
+          if (mv.getType().isMoveOnly(/*orWrapped*/ false))
+            mv = SGF.B.createOpaqueConsumeBeginAccess(loc, mv);
           mv = SGF.B.createUncheckedEnumDataAddrForTake(loc, mv, eltDecl, eltTy);
           // Load a loadable data value.
           if (eltTL.isLoadable())
@@ -1503,6 +1489,13 @@ static Expr *findConsumableStorageReference(Expr *e) {
 bool IsPatternInitialization::tryInitializeFromStorageReference(
     SILGenFunction &SGF, Expr *initializer, SILLocation loc) {
   if (!subInitialization.get()) {
+    // A statically-satisfied test that binds nothing always matches. Borrow
+    // the subject (it may have side effects) and succeed without a test.
+    if (isWildcardIsPattern(pattern)) {
+      FormalEvaluationScope borrowScope(SGF);
+      return (bool)emitTypeTestOperand(SGF, initializer);
+    }
+
     // `if case is T = box` or `if case _ as T = box` bind nothing
     // so they just need to borrow the source within a borrow scope
     // that is closed in the continuation block.
@@ -1626,8 +1619,7 @@ bool EnumElementPatternInitialization::tryInitializeFromStorageReference(
   FormalEvaluationScope scope(SGF);
   LValue lv = SGF.emitLValue(storageExpr, SGFAccessKind::OwnedAddressConsume);
   ManagedValue addr = SGF.emitConsumedLValue(loc, std::move(lv));
-  if (!addr.getType().isAddress())
-    return false;
+  ASSERT(addr.getType().isAddress());
 
   return emitTakeCastAndBind(SGF, loc, addr, sourceType->getCanonicalType(),
                              targetType, subInitialization.get(), getInitInfo(),
@@ -1780,7 +1772,10 @@ public:
       SavedInsertionPointRAII savedIP(SGF.B);
       if (auto *def = bindValue.getValue()->getDefiningInstruction())
         SGF.B.setInsertionPoint(def);
-      SGF.enterLocalVariableAddressableBufferScope(var);
+      // The borrow ends with a formal access (see emitBorrowInto), so the
+      // buffer's scope has to as well.
+      SGF.enterLocalVariableAddressableBufferScope(
+          var, CleanupHandle::invalid(), /*endsWithFormalAccess=*/true);
     }
 
     // Emit debug info for the borrowed noncopyable binding.
@@ -1886,8 +1881,9 @@ struct InitializationForPattern
   }
   InitializationPtr visitIsPattern(IsPattern *P) {
     // A statically-satisfied test that binds nothing matches any value, so it
-    // needs no test and no storage -- it behaves exactly like `_`.
-    if (isWildcardIsPattern(P))
+    // needs no test and no storage.  Copyable subjects behave exactly like `_`;
+    // noncopyable subjects get borrowed later on.
+    if (isWildcardIsPattern(P) && !P->getType()->isNoncopyable())
       return InitializationPtr(new BlackHoleInitialization());
 
     InitializationPtr subInit;
@@ -1925,7 +1921,7 @@ SILGenFunction::emitInitializationForVarDecl(VarDecl *vd, bool forceImmutable,
     assert(SILDebugClient && "Debugger client doesn't support SIL");
     SILValue SV = SILDebugClient->emitLValueForVariable(vd, B);
 
-    VarLocs[vd] = VarLoc(SV, SILAccessEnforcement::Dynamic);
+    VarLocs[vd] = VarLoc(SV, SILAccessEnforcement::Unsafe);
     return InitializationPtr(new KnownAddressInitialization(SV));
   }
 
@@ -2703,12 +2699,42 @@ void SILGenFunction::destroyLocalVariable(SILLocation silLoc, VarDecl *vd) {
   llvm_unreachable("unhandled case");
 }
 
-void
-SILGenFunction::enterLocalVariableAddressableBufferScope(VarDecl *decl,
-                                                         CleanupHandle destroyCleanup) {
+void SILGenFunction::enterLocalVariableAddressableBufferScope(
+    VarDecl *decl, CleanupHandle destroyCleanup, bool endsWithFormalAccess) {
   auto marker = B.createTuple(decl, {});
   AddressableBuffers[decl].insertPoint = marker;
   Cleanups.pushCleanup<DeallocateLocalVariableAddressableBuffer>(decl, destroyCleanup);
+  if (endsWithFormalAccess) {
+    assert(isInFormalEvaluationScope() && "Must be in formal evaluation scope");
+    assert(!destroyCleanup.isValid() &&
+           "the formal access can't track the state of another cleanup");
+    FormalEvalContext.push<AddressableBufferFormalAccess>(
+        SILLocation(decl), Cleanups.getTopCleanup(), decl);
+  }
+}
+
+void SILGenFunction::emitLocalVariableAddressableBufferCleanup(
+    CleanupLocation l, ValueDecl *vd, CleanupHandle destroyVarHandle) {
+  auto addressableBuffer = getAddressableBufferInfo(vd);
+  if (!addressableBuffer) {
+    return;
+  }
+
+  // Reflect the state of the variable's original cleanup.
+  CleanupState cleanupState = CleanupState::Active;
+  if (destroyVarHandle.isValid()) {
+    cleanupState = Cleanups.getCleanup(destroyVarHandle).getState();
+  }
+
+  if (auto *state = addressableBuffer->getState()) {
+    // The addressable buffer was already forced, so clean up now.
+    deallocateAddressable(*this, l, *state, cleanupState);
+  } else {
+    // Remember this insert location in case we need to force the addressable
+    // buffer later.
+    SILInstruction *marker = B.createTuple(l, {});
+    addressableBuffer->cleanupPoints.push_back({marker, cleanupState});
+  }
 }
 
 static bool isFullyAbstractedLowering(SILGenFunction &SGF,
@@ -2780,7 +2806,28 @@ SILGenFunction::getVariableAddressableBuffer(VarDecl *decl,
   }
   
   assert(ownership == ValueOwnership::Shared);
-  
+
+  // The address of a guaranteed indirect argument is value_to_address of the
+  // argument. A buffer that holds a copy of it would have a different address.
+  if (auto *param = dyn_cast<ParamDecl>(decl)) {
+    auto found = GuaranteedIndirectArguments.find(param);
+    if (found != GuaranteedIndirectArguments.end() &&
+        isFullyAbstractedLowering(*this,
+                                  decl->getTypeInContext()->getRValueType(),
+                                  found->second->getType())) {
+      SILValue address = B.createValueToAddress(curLoc, found->second);
+      if (value->getType().isMoveOnlyWrapped()) {
+        address = B.createCopyableToMoveOnlyWrapperAddr(curLoc, address);
+      }
+      if (address->getType().isMoveOnly()) {
+        address = B.createMarkUnresolvedNonCopyableValueInst(
+            address.getLoc(), address,
+            MarkUnresolvedNonCopyableValueInst::CheckKind::NoConsumeOrAssign);
+      }
+      return address;
+    }
+  }
+
   // Check whether the in-memory representation has already been forced.
   if (state) {
     return state->storeBorrow;

@@ -56,6 +56,7 @@
 #include "swift/SILOptimizer/Utils/OwnershipOptUtils.h"
 #include "swift/SILOptimizer/Utils/SILInliner.h"
 #include "swift/SILOptimizer/Utils/SILSSAUpdater.h"
+#include "llvm/ADT/MapVector.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 
@@ -689,7 +690,7 @@ getEnumCaseRecursive(SILValue Val, SILBasicBlock *UsedInBB, int RecursionDepth,
     return nullptr;
 
   // Handle the obvious case.
-  if (auto *EI = dyn_cast<EnumInst>(Val))
+  if (auto *EI = dyn_cast<EnumInst>(lookThroughOwnershipInsts(Val)))
     return EI->getElement();
 
   // Check if the value is dominated by a switch_enum, e.g.
@@ -1204,6 +1205,101 @@ TrampolineDest::TrampolineDest(SILBasicBlock *sourceBB,
   destBB = destBlock;
 }
 
+/// Clones the debug_values of a bypassed \p trampolineBB before \p insertPt.
+static void forwardTrampolineDebugValues(SILBasicBlock *trampolineBB,
+                                         SILInstruction *insertPt) {
+  for (SILInstruction &inst : *trampolineBB) {
+    if (isa<DebugValueInst>(inst))
+      inst.clone(insertPt);
+  }
+}
+
+/// Identifies the variable described by \p dvi. Fragments are separate
+/// variables.
+static SILDebugVariable getVariableKey(DebugValueInst *dvi) {
+  SILDebugVariable var = *dvi->getVarInfo();
+  var.Type = std::nullopt;
+  var.DIExpr = var.DIExpr.getFragmentPart();
+  return var;
+}
+
+/// Whether \p a and \p b describe the same value of a variable.
+static bool isSameDebugValue(DebugValueInst *a, DebugValueInst *b) {
+  // Debug reconstruction blocks are not compared.
+  if (a->getDebugReconstructionBlock() || b->getDebugReconstructionBlock())
+    return false;
+  return a->getSingleOperand() == b->getSingleOperand() &&
+         a->getCompleteVarInfo() == b->getCompleteVarInfo() &&
+         a->usesMoveableValueDebugInfo() == b->usesMoveableValueDebugInfo() &&
+         a->hasTrace() == b->hasTrace();
+}
+
+/// Creates a debug_value before \p insertPt which describes the variable of
+/// \p dvi as optimized out.
+static void createKilledDebugValue(DebugValueInst *dvi,
+                                   SILInstruction *insertPt) {
+  SILFunction *f = dvi->getFunction();
+  // When fragments are removed, this could just use the vartype.
+  SILValue described;
+  if (auto *debugBB = dvi->getDebugReconstructionBlock())
+    described = cast<ReturnInst>(debugBB->getTerminator())->getOperand();
+  else
+    described = dvi->getSingleOperand();
+  SILType type = described->getType().getObjectType();
+  SILDebugVariable var = dvi->getCompleteVarInfo();
+  // Like killOperand: address-only types keep the address and deref.
+  if (!type.isLoadableOrOpaque(*f)) {
+    type = type.getAddressType();
+  } else if (var.DIExpr.startsWithDeref()) {
+    var.DIExpr.eraseElement(var.DIExpr.element_begin());
+  }
+  SILBuilder builder(insertPt, dvi->getDebugScope());
+  builder.createDebugValue(dvi->getLoc(), SILUndef::get(f, type), var,
+                           dvi->usesMoveableValueDebugInfo(), dvi->hasTrace());
+}
+
+/// Joins the debug_values of \p trampolineBBs, the paths to a common
+/// destination, before \p insertPt. The last debug_value of a variable in each
+/// path is kept if it is the same on all paths, and killed otherwise.
+static void joinTrampolineDebugValues(ArrayRef<SILBasicBlock *> trampolineBBs,
+                                      SILInstruction *insertPt) {
+  size_t trampolineCount = trampolineBBs.size();
+  // Map of each debug variable to the debug_values defining them in each
+  // trampoline. The SmallVector stores one debug_value per trampoline.
+  llvm::MapVector<SILDebugVariable, SmallVector<DebugValueInst *, 2>>
+      lastDebugValues;
+  for (size_t i = 0; i != trampolineCount; ++i) {
+    for (SILInstruction &inst : *trampolineBBs[i]) {
+      auto *dvi = dyn_cast<DebugValueInst>(&inst);
+      if (!dvi)
+        continue;
+      auto &debugValues = lastDebugValues[getVariableKey(dvi)];
+      debugValues.resize(trampolineCount);
+      // Set this debug_value as defining the variable for the current
+      // trampoline. Only the last definition is kept.
+      debugValues[i] = dvi;
+    }
+  }
+  for (auto &entry : lastDebugValues) {
+    ArrayRef<DebugValueInst *> debugValues = entry.second;
+    // Find the first nonnull debug_value, and check if the debug_value is the
+    // same in all trampolines.
+    DebugValueInst *first =
+        *llvm::find_if(debugValues, [](DebugValueInst *dvi) { return dvi; });
+    bool allSame = llvm::all_of(debugValues, [&](DebugValueInst *dvi) {
+      return dvi && isSameDebugValue(dvi, first);
+    });
+    // The debug_value is cloned if they are all the same, otherwise it is
+    // killed. Debug reconstruction block comparison is not supported.
+    // Moving the debug_value up is safe: as critical edges don't exist in
+    // SIL, all values that exist in the trampoline exist at insertPt.
+    if (allSame)
+      first->clone(insertPt);
+    else
+      createKilledDebugValue(first, insertPt);
+  }
+}
+
 #ifndef NDEBUG
 /// Is the block reachable from the entry.
 static bool isReachable(SILBasicBlock *Block) {
@@ -1226,11 +1322,17 @@ static llvm::cl::opt<bool> SimplifyUnconditionalBranches(
     "simplify-cfg-simplify-unconditional-branches", llvm::cl::init(true));
 
 /// Returns true if \p block has less instructions than \p other.
+/// Debug instructions are not counted, so they cannot change the block order.
 static bool hasLessInstructions(SILBasicBlock *block, SILBasicBlock *other) {
-  auto blockIter = block->begin();
-  auto blockEnd = block->end();
-  auto otherIter = other->begin();
-  auto otherEnd = other->end();
+  auto isNonDebug = [](SILInstruction &inst) {
+    return !inst.isDebugInstruction();
+  };
+  auto blockInsts = llvm::make_filter_range(*block, isNonDebug);
+  auto otherInsts = llvm::make_filter_range(*other, isNonDebug);
+  auto blockIter = blockInsts.begin();
+  auto blockEnd = blockInsts.end();
+  auto otherIter = otherInsts.begin();
+  auto otherEnd = otherInsts.end();
   while (true) {
     if (otherIter == otherEnd)
       return false;
@@ -1354,6 +1456,8 @@ bool SimplifyCFG::simplifyBranchBlock(BranchInst *BI) {
     LLVM_DEBUG(llvm::dbgs()
                << "jump to trampoline from bb" << BB->getDebugID() << " to bb"
                << trampolineDest.destBB->getDebugID() << '\n');
+    // Debug values from the bypassed trampoline are forwarded before the `br`.
+    forwardTrampolineDebugValues(DestBB, BI);
     SILBuilderWithScope(BI).createBranch(BI->getLoc(), trampolineDest.destBB,
                                          trampolineDest.newSourceBranchArgs);
     // Eliminating the trampoline can expose opportunities to improve the
@@ -1578,6 +1682,10 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
                << trueTrampolineDest.destBB->getDebugID() << '\n');
 
     eraseTrampolineDestArgs(trueTrampolineDest);
+    // Debug values from the bypassed trampoline are forwarded to its
+    // destination, as the destination has exactly one predecessor.
+    forwardTrampolineDebugValues(TrueSide,
+                                 &*trueTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
         BI->getLoc(), BI->getCondition(), trueTrampolineDest.destBB,
         FalseSide, BI->getTrueBBCount(), BI->getFalseBBCount());
@@ -1599,6 +1707,8 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
                << falseTrampolineDest.destBB->getDebugID() << '\n');
 
     eraseTrampolineDestArgs(falseTrampolineDest);
+    forwardTrampolineDebugValues(FalseSide,
+                                 &*falseTrampolineDest.destBB->begin());
     SILBuilderWithScope(BI).createCondBranch(
         BI->getLoc(), BI->getCondition(), TrueSide,
         falseTrampolineDest.destBB, BI->getTrueBBCount(),
@@ -1613,28 +1723,16 @@ bool SimplifyCFG::simplifyCondBrBlock(CondBranchInst *BI) {
 
   // Simplify cond_br where both sides jump to the same blocks with the same
   // args.
-  auto condBrToBr = [&](ArrayRef<SILValue> branchArgs, SILBasicBlock *newDest) {
+  if (trueTrampolineDest && (trueTrampolineDest == falseTrampolineDest)) {
     LLVM_DEBUG(llvm::dbgs()
                << "replace cond_br with same dests with br: " << *BI);
-    SILBuilderWithScope(BI).createBranch(BI->getLoc(), newDest, branchArgs);
+    joinTrampolineDebugValues({TrueSide, FalseSide}, BI);
+    SILBuilderWithScope(BI).createBranch(BI->getLoc(),
+                                         trueTrampolineDest.destBB,
+                                         trueTrampolineDest.newSourceBranchArgs);
     BI->eraseFromParent();
     addToWorklist(ThisBB);
     ++NumConstantFolded;
-  };
-  if (trueTrampolineDest.destBB == FalseSide
-      && trueTrampolineDest.newSourceBranchArgs.empty()) {
-    condBrToBr(trueTrampolineDest.newSourceBranchArgs, FalseSide);
-    removeIfDead(TrueSide);
-    return true;
-  }
-  if (falseTrampolineDest.destBB == TrueSide) {
-    condBrToBr(falseTrampolineDest.newSourceBranchArgs, TrueSide);
-    removeIfDead(FalseSide);
-    return true;
-  }
-  if (trueTrampolineDest && (trueTrampolineDest == falseTrampolineDest)) {
-    condBrToBr(trueTrampolineDest.newSourceBranchArgs,
-               trueTrampolineDest.destBB);
     removeIfDead(TrueSide);
     removeIfDead(FalseSide);
     return true;
@@ -2216,7 +2314,7 @@ bool SimplifyCFG::simplifySwitchEnumBlock(SwitchEnumInst *SEI) {
   }
 
   if (EI && isInstructionTriviallyDead(EI)) {
-    EI->replaceAllUsesOfAllResultsWithUndef();
+    salvageDebugInfo(EI);
     EI->eraseFromParent();
   }
 
@@ -2544,15 +2642,80 @@ static bool isTryApplyWithUnreachableError(TryApplyInst *TAI,
   return false;
 }
 
+/// Determines how the apply that replaces \p TAI calls \p callee, which is
+/// converted to the try_apply's callee, and returns false if it can't.
+///
+/// If the try_apply is the only user of each conversion, and each conversion
+/// forwards the ownership of its operand, they're deleted along with it, and
+/// the apply uses the callee as the try_apply used the conversions. Otherwise,
+/// the conversions still use the callee, so the apply needs a copy of the
+/// callee, and a consumed old callee is destroyed.
+static bool canReplaceConvertedCallee(
+    TryApplyInst *TAI, SILValue callee,
+    SmallVectorImpl<SingleValueInstruction *> &deadConversions,
+    bool &needsCalleeCopy) {
+  needsCalleeCopy = false;
+
+  // If the try_apply's callee doesn't need to be cleaned up, neither does
+  // the callee it was converted from, so the apply can use the callee as is.
+  SILValue oldCallee = TAI->getCallee();
+  if (!requiresOSSACleanup(oldCallee))
+    return true;
+
+  // isTryApplyOfConvertFunction ensures that the use-def chain from the
+  // try_apply's callee to the callee only involves conversion instructions.
+  for (SILValue value = oldCallee; value != callee;) {
+    auto *conversion = cast<SingleValueInstruction>(value);
+    Operand &operand = conversion->getAllOperands()[0];
+    // A conversion that doesn't forward ownership, such as a
+    // convert_escape_to_noescape of an escaping closure, leaves the callee
+    // with a lifetime of its own, so the apply can't take its place.
+    auto ownership = operand.getOperandOwnership();
+    if (!hasOneNonDebugUse(value) ||
+        (ownership != OperandOwnership::ForwardingConsume &&
+         ownership != OperandOwnership::GuaranteedForwarding &&
+         ownership != OperandOwnership::TrivialUse)) {
+      deadConversions.clear();
+      break;
+    }
+    deadConversions.push_back(conversion);
+    value = operand.get();
+  }
+  if (!deadConversions.empty())
+    return true;
+
+  SILFunction *fn = TAI->getFunction();
+  needsCalleeCopy = requiresOSSACleanup(callee);
+  // A noncopyable callee, such as an exactly-once closure, can't be copied.
+  if (needsCalleeCopy && callee->getType().isMoveOnly())
+    return false;
+  // A consumed old callee would have to be destroyed, which isn't possible if
+  // it can't be destroyed implicitly, as an exactly-once closure can't.
+  if (TAI->getCalleeOperand()->isConsuming() &&
+      !oldCallee->getType().isImplicitlyDestroyable(*fn))
+    return false;
+  return true;
+}
+
 bool SimplifyCFG::simplifyTryApplyBlock(TryApplyInst *TAI) {
   SILValue Callee;
   SILType CalleeType;
 
-  // Two reasons for converting a try_apply to an apply.
-  if (!isTryApplyOfConvertFunction(TAI, Callee, CalleeType) &&
-      !isTryApplyWithUnreachableError(TAI, Callee, CalleeType)) {
-    return false;
+  // Two reasons for converting a try_apply to an apply. When the error block
+  // is unreachable, the new apply calls the same value as the try_apply, and
+  // uses it in the same way.
+  SmallVector<SingleValueInstruction *, 4> deadConversions;
+  bool needsCalleeCopy = false;
+  bool isConversion =
+      isTryApplyOfConvertFunction(TAI, Callee, CalleeType) &&
+      canReplaceConvertedCallee(TAI, Callee, deadConversions, needsCalleeCopy);
+  if (!isConversion) {
+    deadConversions.clear();
+    needsCalleeCopy = false;
+    if (!isTryApplyWithUnreachableError(TAI, Callee, CalleeType))
+      return false;
   }
+
   LLVM_DEBUG(llvm::dbgs() << "simplify try_apply block\n");
 
   auto CalleeFnTy = CalleeType.castTo<SILFunctionType>();
@@ -2614,14 +2777,10 @@ bool SimplifyCFG::simplifyTryApplyBlock(TryApplyInst *TAI) {
 
   LLVM_DEBUG(llvm::dbgs() << "replace with apply: " << *TAI);
 
-  // If the new callee is owned, copy it to extend the lifetime
-  //
-  // TODO: The original convert_function will likely be dead after
-  // replacement. It could be deleted on-the-fly with a utility to avoid
-  // creating a new copy.
+  // If the conversions still use the callee, copy it to extend the lifetime.
   auto calleeLoc = RegularLocation::getAutoGeneratedLocation();
   auto newCallee = Callee;
-  if (requiresOSSACleanup(newCallee)) {
+  if (needsCalleeCopy) {
     newCallee = SILBuilderWithScope(newCallee->getNextInstruction())
                     .createCopyValue(calleeLoc, newCallee);
     newCallee = makeValueAvailable(newCallee, TAI->getParent());
@@ -2645,15 +2804,24 @@ bool SimplifyCFG::simplifyTryApplyBlock(TryApplyInst *TAI) {
   BranchInst *branch = Builder.createBranch(Loc, NormalBB, {CastedResult});
 
   auto *oldCalleeOper = TAI->getCalleeOperand();
-  if (oldCalleeOper->getOwnershipConstraint().isConsuming()) {
-    // Destroy the oldCallee before the new call.
-    SILBuilderWithScope(NewAI).createDestroyValue(TAI->getLoc(),
-                                                  oldCalleeOper->get());
-  } else if (newCallee != Callee) {
+  bool keepsConversions = isConversion && deadConversions.empty();
+  if (oldCalleeOper->isConsuming()) {
+    // The old callee is no longer consumed by a call, so destroy it before the
+    // new call, which consumes the copy, if any.
+    if (keepsConversions)
+      SILBuilderWithScope(NewAI).createDestroyValue(TAI->getLoc(),
+                                                    oldCalleeOper->get());
+  } else if (needsCalleeCopy) {
     // Destroy the copied newCallee after the call.
     SILBuilderWithScope(branch).createDestroyValue(TAI->getLoc(), newCallee);
   }
   TAI->eraseFromParent();
+
+  // Delete the conversions, starting with the try_apply's callee.
+  for (auto *conversion : deadConversions) {
+    salvageDebugInfo(conversion);
+    eraseFromParentWithDebugInsts(conversion);
+  }
   return true;
 }
 
@@ -2679,6 +2847,9 @@ bool SimplifyCFG::simplifyTermWithIdenticalDestBlocks(SILBasicBlock *BB) {
   }
   TermInst *Term = BB->getTerminator();
   LLVM_DEBUG(llvm::dbgs() << "replace term with identical dests: " << *Term);
+  SmallVector<SILBasicBlock *, 8> trampolineBBs(
+      BB->getSuccessorBlocks().begin(), BB->getSuccessorBlocks().end());
+  joinTrampolineDebugValues(trampolineBBs, Term);
   SILBuilderWithScope(Term).createBranch(Term->getLoc(), commonDest.destBB,
                                          commonDest.newSourceBranchArgs);
   Term->eraseFromParent();

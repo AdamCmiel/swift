@@ -446,34 +446,16 @@ void SILGenFunction::emitCheckedCastBranch(
 /// \param conditional Whether to emit a conditional downcast; if
 /// false, this will emit a forced downcast.
 static RValue emitCollectionDowncastExpr(SILGenFunction &SGF,
-                                         ManagedValue source,
-                                         Type sourceType,
-                                         SILLocation loc,
-                                         Type destType,
-                                         SGFContext C,
-                                         bool conditional) {
-  // Compute substitutions for the intrinsic call.
+                                         ManagedValue source, Type sourceType,
+                                         SILLocation loc, Type destType,
+                                         SGFContext C, bool conditional) {
   auto fromCollection = sourceType->getCanonicalType();
   auto toCollection = destType->getCanonicalType();
-  // Get the intrinsic function.
-  FuncDecl *fn = nullptr;
-  if (fromCollection->isArray()) {
-    fn = conditional ? SGF.SGM.getArrayConditionalCast(loc)
-                     : SGF.SGM.getArrayForceCast(loc);
-  } else if (fromCollection->isDictionary()) {
-    fn = (conditional
-           ? SGF.SGM.getDictionaryDownCastConditional(loc)
-           : SGF.SGM.getDictionaryDownCast(loc));
-  } else if (fromCollection->isSet()) {
-    fn = (conditional
-           ? SGF.SGM.getSetDownCastConditional(loc)
-           : SGF.SGM.getSetDownCast(loc));
-  } else {
-    llvm_unreachable("unsupported collection upcast kind");
-  }
-
-  return SGF.emitCollectionConversion(loc, fn, fromCollection, toCollection,
-                                      source, C);
+  auto castKind = conditional
+                      ? SILGenFunction::CollectionCastKind::ConditionalDowncast
+                      : SILGenFunction::CollectionCastKind::ForceDowncast;
+  return SGF.emitCollectionConversion(loc, fromCollection, toCollection, source,
+                                      castKind, C);
 }
 
 static ManagedValue
@@ -774,6 +756,16 @@ SILValue Lowering::emitIsa(SILGenFunction &SGF, SILLocation loc,
     auto sourceType =
         operand->getType()->getWithoutSpecifierType()->getCanonicalType();
     auto targetCanType = targetType->getCanonicalType();
+
+    // FIXME: The `isNoncopyable()` restriction shouldn't be needed here,
+    // but that actually changes the behavior of some Copyable casts where
+    // Sema and the runtime disagree.
+    if (castKind == CheckedCastKind::Coercion && sourceType->isNoncopyable()) {
+      FormalEvaluationScope borrowScope(SGF);
+      (void)emitTypeTestOperand(SGF, operand);
+      auto i1Ty = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
+      return SGF.B.createIntegerLiteral(loc, i1Ty, 1);
+    }
     if (canUseTypeTestForIsa(SGF, sourceType, targetCanType, castKind)) {
       auto i1Ty = SILType::getBuiltinIntegerType(1, SGF.getASTContext());
 
@@ -800,6 +792,11 @@ SILValue Lowering::emitIsa(SILGenFunction &SGF, SILLocation loc,
       return contBB->createPhiArgument(i1Ty, OwnershipKind::None);
     }
   }
+
+  // The lowering below consumes its operand. Computing a closure's captures
+  // assumes that this only happens for a cast that involves a COM existential
+  // or a value whose representation depends on abstraction (see
+  // FindCapturedVars::isBorrowingIsCheck()).
 
   // Handle collection downcasts separately.
   if (castKind == CheckedCastKind::ArrayDowncast ||

@@ -29,6 +29,7 @@
 #include "Varargs.h"
 #include "swift/AST/ASTContext.h"
 #include "swift/AST/ASTMangler.h"
+#include "swift/AST/Builtins.h"
 #include "swift/AST/CanTypeVisitor.h"
 #include "swift/AST/ConformanceLookup.h"
 #include "swift/AST/Decl.h"
@@ -40,10 +41,12 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/InFlightSubstitution.h"
 #include "swift/AST/KnownProtocols.h"
+#include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/ParameterList.h"
 #include "swift/AST/ProtocolConformance.h"
 #include "swift/AST/SubstitutionMap.h"
 #include "swift/AST/Type.h"
+#include "swift/AST/TypeWalker.h"
 #include "swift/AST/Types.h"
 #include "swift/Basic/Assertions.h"
 #include "swift/Basic/Defer.h"
@@ -931,9 +934,14 @@ RValue SILGenFunction::emitRValueForSelfInDelegationInit(SILLocation loc,
   // to the delegating initializer is a metatype. Thus, we perform a
   // load_borrow. And move from WillSharedBorrowSelf -> DidSharedBorrowSelf.
   if (SelfInitDelegationState == SILGenFunction::WillSharedBorrowSelf) {
-    assert(C.isGuaranteedPlusZeroOk() &&
-           "This should only be called if guaranteed plus zero is ok");
     SelfInitDelegationState = SILGenFunction::DidSharedBorrowSelf;
+    // If +1 is requested, it's a misuse of self that we expect
+    // definite initialization to diagnose.
+    if (!C.isGuaranteedPlusZeroOk()) {
+      const auto &typeLowering = getTypeLowering(addr->getType());
+      ManagedValue result = emitLoad(loc, addr, typeLowering, C, IsNotTake);
+      return RValue(*this, loc, refType, result);
+    }
     ManagedValue result =
         B.createLoadBorrow(loc, ManagedValue::forBorrowedAddressRValue(addr));
     return RValue(*this, loc, refType, result);
@@ -942,8 +950,12 @@ RValue SILGenFunction::emitRValueForSelfInDelegationInit(SILLocation loc,
   // If we are already in the did shared borrow self state, just return the
   // shared borrow value.
   if (SelfInitDelegationState == SILGenFunction::DidSharedBorrowSelf) {
-    assert(C.isGuaranteedPlusZeroOk() &&
-           "This should only be called if guaranteed plus zero is ok");
+    // As above, +1 indicates a misuse of self for definite initialization to diagnose.
+    if (!C.isGuaranteedPlusZeroOk()) {
+      const auto &typeLowering = getTypeLowering(addr->getType());
+      ManagedValue result = emitLoad(loc, addr, typeLowering, C, IsNotTake);
+      return RValue(*this, loc, refType, result);
+    }
     ManagedValue result =
         B.createLoadBorrow(loc, ManagedValue::forBorrowedAddressRValue(addr));
     return RValue(*this, loc, refType, result);
@@ -1585,16 +1597,82 @@ RValue RValueEmitter::visitMetatypeConversionExpr(MetatypeConversionExpr *E,
   return RValue(SGF, E, ManagedValue::forObjectRValueWithoutOwnership(upcast));
 }
 
-RValue SILGenFunction::emitCollectionConversion(SILLocation loc,
-                                                FuncDecl *fn,
-                                                CanType fromCollection,
-                                                CanType toCollection,
-                                                ManagedValue mv,
-                                                SGFContext C) {
-  SmallVector<Type, 4> replacementTypes;
+static bool elementConversionNeedsThunk(CanType fromType, CanType toType);
+static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
+                                               SILLocation loc,
+                                               CanType fromType,
+                                               CanType toType);
 
-  auto fromArgs = cast<NominalType>(fromCollection)->getGenericArgs();
-  auto toArgs = cast<NominalType>(toCollection)->getGenericArgs();
+RValue SILGenFunction::emitCollectionConversion(
+    SILLocation loc, CanType fromCollection, CanType toCollection,
+    ManagedValue mv, CollectionCastKind castKind, SGFContext C) {
+  CanNominalType fromNominal = cast<NominalType>(fromCollection);
+  CanNominalType toNominal = cast<NominalType>(toCollection);
+  auto fromArgs = fromNominal.getGenericArgs();
+  auto toArgs = toNominal.getGenericArgs();
+
+  FuncDecl *fn = nullptr;
+  ManagedValue keyConversion;
+  ManagedValue valueConversion;
+
+  bool isArray = fromCollection->isArray();
+  bool isDictionary = fromCollection->isDictionary();
+  bool isSet = fromCollection->isSet();
+  assert((isArray || isDictionary || isSet) && "unsupported collection type");
+
+  switch (castKind) {
+  case CollectionCastKind::Upcast: {
+    // Determine element types and whether thunks are needed.
+    if (isArray) {
+      if (elementConversionNeedsThunk(fromArgs[0], toArgs[0])) {
+        fn = SGM.getArrayWitnessCast(loc);
+        valueConversion =
+            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
+      } else {
+        fn = SGM.getArrayForceCast(loc);
+      }
+    } else if (isDictionary) {
+      if (elementConversionNeedsThunk(fromArgs[0], toArgs[0]) ||
+          elementConversionNeedsThunk(fromArgs[1], toArgs[1])) {
+        fn = SGM.getDictionaryWitnessCast(loc);
+        keyConversion =
+            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
+        valueConversion =
+            createValueConversionThunk(*this, loc, fromArgs[1], toArgs[1]);
+      } else {
+        fn = SGM.getDictionaryUpCast(loc);
+      }
+    } else {
+      if (elementConversionNeedsThunk(fromArgs[0], toArgs[0])) {
+        fn = SGM.getSetWitnessCast(loc);
+        valueConversion =
+            createValueConversionThunk(*this, loc, fromArgs[0], toArgs[0]);
+      } else {
+        fn = SGM.getSetUpCast(loc);
+      }
+    }
+    break;
+  }
+  case CollectionCastKind::ForceDowncast:
+    if (isArray)
+      fn = SGM.getArrayForceCast(loc);
+    else if (isDictionary)
+      fn = SGM.getDictionaryDownCast(loc);
+    else
+      fn = SGM.getSetDownCast(loc);
+    break;
+  case CollectionCastKind::ConditionalDowncast:
+    if (isArray)
+      fn = SGM.getArrayConditionalCast(loc);
+    else if (isDictionary)
+      fn = SGM.getDictionaryDownCastConditional(loc);
+    else
+      fn = SGM.getSetDownCastConditional(loc);
+    break;
+  }
+
+  // Build substitution map.
+  SmallVector<Type, 4> replacementTypes;
   replacementTypes.insert(replacementTypes.end(),
                           fromArgs.begin(), fromArgs.end());
   replacementTypes.insert(replacementTypes.end(),
@@ -1605,36 +1683,312 @@ RValue SILGenFunction::emitCollectionConversion(SILLocation loc,
   auto subMap =
     SubstitutionMap::get(genericSig, replacementTypes,
                          LookUpConformanceInModule());
-  return emitApplyOfLibraryIntrinsic(loc, fn, subMap, {mv}, C);
-}
 
-RValue RValueEmitter::
-visitCollectionUpcastConversionExpr(CollectionUpcastConversionExpr *E,
-                                    SGFContext C) {
-  
-  SILLocation loc = RegularLocation(E);
-  
-  // Get the sub expression argument as a managed value
-  auto mv = SGF.emitRValueAsSingleValue(E->getSubExpr());
-  
-  // Compute substitutions for the intrinsic call.
-  auto fromCollection = E->getSubExpr()->getType()->getCanonicalType();
-  auto toCollection = E->getType()->getCanonicalType();
+  SmallVector<ManagedValue, 3> args = {mv};
+  unsigned argIndex = 1;
+  for (ManagedValue thunk : {keyConversion, valueConversion}) {
+    if (!thunk)
+      continue;
 
-  // Get the intrinsic function.
-  FuncDecl *fn = nullptr;
-  if (fromCollection->isArray()) {
-    fn = SGF.SGM.getArrayForceCast(loc);
-  } else if (fromCollection->isDictionary()) {
-    fn = SGF.SGM.getDictionaryUpCast(loc);
-  } else if (fromCollection->isSet()) {
-    fn = SGF.SGM.getSetUpCast(loc);
-  } else {
-    llvm_unreachable("unsupported collection upcast kind");
+    CanType origParamType = fn->getParameters()
+                                ->get(argIndex)
+                                ->getInterfaceType()
+                                ->getCanonicalType();
+    CanType substParamType = origParamType.subst(subMap)->getCanonicalType();
+
+    // Reabstract the thunk to the stdlib function's expected abstraction
+    // pattern.
+    AbstractionPattern origParam(
+        fn->getGenericSignature().getCanonicalSignature(), origParamType);
+
+    auto value = emitSubstToOrigValue(loc, thunk, origParam, substParamType);
+    args.push_back(value);
+    argIndex++;
   }
 
-  return SGF.emitCollectionConversion(loc, fn, fromCollection, toCollection,
-                                      mv, C);
+  return emitApplyOfLibraryIntrinsic(loc, fn, subMap, args, C);
+}
+
+/// Check whether the conversion between two types involves a function type
+/// change at any nesting level that swift_dynamicCast cannot handle.
+static bool elementConversionNeedsThunk(CanType fromType, CanType toType) {
+  if (fromType == toType)
+    return false;
+
+  // Function type conversions cannot be performed by the runtime.
+  if (isa<AnyFunctionType>(fromType) && isa<AnyFunctionType>(toType))
+    return true;
+
+  // Check tuple elements.
+  if (auto fromTuple = dyn_cast<TupleType>(fromType)) {
+    if (auto toTuple = dyn_cast<TupleType>(toType)) {
+      for (unsigned i = 0, n = fromTuple->getNumElements(); i != n; ++i) {
+        if (elementConversionNeedsThunk(fromTuple.getElementType(i),
+                                        toTuple.getElementType(i)))
+          return true;
+      }
+      return false;
+    }
+  }
+
+  // Check optional wrapped type.
+  if (auto fromObj = fromType.getOptionalObjectType()) {
+    if (auto toObj = toType.getOptionalObjectType())
+      return elementConversionNeedsThunk(fromObj, toObj);
+  }
+
+  // Check nested collection element types.
+  if (auto fromNom = dyn_cast<NominalType>(fromType)) {
+    if (auto toNom = dyn_cast<NominalType>(toType)) {
+      if (fromNom->getDecl() == toNom->getDecl()) {
+        auto fromArgs = fromNom.getGenericArgs();
+        auto toArgs = toNom.getGenericArgs();
+        for (unsigned i = 0, n = fromArgs.size(); i != n; ++i) {
+          if (elementConversionNeedsThunk(fromArgs[i], toArgs[i]))
+            return true;
+        }
+        return false;
+      }
+    }
+  }
+
+  return false;
+}
+
+static ManagedValue convertFunctionRepresentation(
+    SILGenFunction &SGF, SILLocation loc, ManagedValue source,
+    CanAnyFunctionType sourceFormalTy, CanAnyFunctionType resultFormalTy);
+
+/// Build the body of a value conversion thunk that converts a value of
+/// fromType to toType using emitTransformedValue.
+static void buildValueConversionThunkBody(SILGenFunction &SGF, SILLocation loc,
+                                          CanType fromType, CanType toType) {
+  FullExpr scope(SGF.Cleanups, CleanupLocation(loc));
+
+  SmallVector<ManagedValue, 1> params;
+  SmallVector<ManagedValue, 1> indirectResults;
+  SGF.collectThunkParams(loc, params, &indirectResults);
+
+  ManagedValue input = params[0];
+
+  ManagedValue output;
+  auto fromFnType = dyn_cast<AnyFunctionType>(fromType);
+  auto toFnType = dyn_cast<AnyFunctionType>(toType);
+
+  if (fromFnType && toFnType &&
+      fromFnType->getRepresentation() != toFnType->getRepresentation()) {
+    // Cross-representation function conversion: decompose into signature
+    // change + representation bridge, mirroring visitFunctionConversionExpr.
+    switch (fromFnType->getRepresentation()) {
+    case AnyFunctionType::Representation::Swift:
+    case AnyFunctionType::Representation::Thin: {
+      // Native source: adjust signature first, then bridge representation.
+      auto adjustedDestType = Lowering::adjustFunctionType(
+          toFnType, fromFnType->getRepresentation(),
+          fromFnType->getClangTypeInfo());
+      if (fromFnType != adjustedDestType)
+        input =
+            SGF.emitTransformedValue(loc, input, fromType, adjustedDestType);
+      output = convertFunctionRepresentation(SGF, loc, input, adjustedDestType,
+                                             toFnType);
+      break;
+    }
+    case AnyFunctionType::Representation::Block:
+    case AnyFunctionType::Representation::CFunctionPointer: {
+      // Foreign source: bridge representation first, then adjust signature.
+      auto adjustedSrcType = Lowering::adjustFunctionType(
+          fromFnType, toFnType->getRepresentation(),
+          toFnType->getClangTypeInfo());
+      if (fromFnType != adjustedSrcType)
+        input = convertFunctionRepresentation(SGF, loc, input, fromFnType,
+                                              adjustedSrcType);
+      output = SGF.emitTransformedValue(loc, input, adjustedSrcType, toType);
+      break;
+    }
+    }
+  } else {
+    output = SGF.emitTransformedValue(loc, input, fromType, toType);
+  }
+
+  if (!indirectResults.empty()) {
+    output.forwardInto(SGF, loc, indirectResults[0].getLValueAddress());
+    scope.pop();
+    SGF.B.createReturn(loc, SGF.emitEmptyTuple(loc));
+  } else {
+    SILValue result = output.forward(SGF);
+    scope.pop();
+    SGF.B.createReturn(loc, result);
+  }
+}
+
+/// Create a SIL thunk that converts a value of fromType to toType and
+/// return a ManagedValue for a thick function reference to it.
+static ManagedValue createValueConversionThunk(SILGenFunction &SGF,
+                                               SILLocation loc,
+                                               CanType fromType,
+                                               CanType toType) {
+  auto &SGM = SGF.SGM;
+  auto &ctx = SGF.getASTContext();
+
+  auto loweredFromTy = SGF.getLoweredType(fromType);
+  auto loweredToTy = SGF.getLoweredType(toType);
+
+  // Build parameter info. Use owned convention because the thunk body
+  // may consume the input (e.g., when creating a function conversion thunk).
+  auto paramConvention = loweredFromTy.isAddressOnly(SGF.F)
+                             ? ParameterConvention::Indirect_In
+                             : ParameterConvention::Direct_Owned;
+  SILParameterInfo param(loweredFromTy.getASTType(), paramConvention);
+
+  // Build result info.
+  SmallVector<SILResultInfo, 1> results;
+  auto resultConvention = loweredToTy.isAddressOnly(SGF.F)
+                              ? ResultConvention::Indirect
+                              : ResultConvention::Owned;
+  results.push_back({loweredToTy.getASTType(), resultConvention});
+
+  // Build the thin noescape function type for the thunk.
+  auto extInfo = SILFunctionType::ExtInfo::getThin();
+
+  // Handle generic signature if types involve archetypes.
+  CanGenericSignature genericSig;
+  GenericEnvironment *genericEnv = nullptr;
+  SubstitutionMap interfaceSubs;
+  CanType manglingFromType = fromType;
+  CanType manglingToType = toType;
+
+  bool hasArchetypes = fromType->hasArchetype() || toType->hasArchetype();
+  if (hasArchetypes) {
+    SmallVector<GenericEnvironment *, 2> capturedEnvs;
+    auto collectLocalArchetypes = [&](CanType t) {
+      if (auto local = dyn_cast<LocalArchetypeType>(t)) {
+        auto *env = local->getGenericEnvironment();
+        if (std::find(capturedEnvs.begin(), capturedEnvs.end(), env) ==
+            capturedEnvs.end())
+          capturedEnvs.push_back(env);
+      }
+    };
+    fromType.visit(collectLocalArchetypes);
+    toType.visit(collectLocalArchetypes);
+
+    auto baseGenericSig =
+        SGF.F.getLoweredFunctionType()->getInvocationGenericSignature();
+
+    if (capturedEnvs.empty()) {
+      genericSig = baseGenericSig;
+      genericEnv = SGF.F.getGenericEnvironment();
+      interfaceSubs = SGF.F.getForwardingSubstitutionMap();
+    } else {
+      genericSig = buildGenericSignatureWithCapturedEnvironments(
+                       ctx, baseGenericSig, capturedEnvs)
+                       .getCanonicalSignature();
+      genericEnv = genericSig.getGenericEnvironment();
+      interfaceSubs = buildSubstitutionMapWithCapturedEnvironments(
+          SGF.F.getForwardingSubstitutionMap(), genericSig, capturedEnvs);
+    }
+
+    auto mapToInterface = [&](CanType t) -> CanType {
+      auto mapped =
+          mapLocalArchetypesOutOfContext(t, baseGenericSig, capturedEnvs);
+      if (mapped->hasArchetype())
+        mapped = mapped->mapTypeOutOfEnvironment();
+      return mapped->getCanonicalType();
+    };
+    manglingFromType = mapToInterface(fromType);
+    manglingToType = mapToInterface(toType);
+
+    auto interfaceFromTy = SGF.getLoweredType(
+        AbstractionPattern(genericSig, manglingFromType), fromType);
+    auto interfaceToTy = SGF.getLoweredType(
+        AbstractionPattern(genericSig, manglingToType), toType);
+
+    auto interfaceFromLowered =
+        SGF.SGM.Types
+            .getLoweredType(AbstractionPattern(genericSig, manglingFromType),
+                            manglingFromType, TypeExpansionContext::minimal())
+            .getASTType();
+    auto interfaceToLowered =
+        SGF.SGM.Types
+            .getLoweredType(AbstractionPattern(genericSig, manglingToType),
+                            manglingToType, TypeExpansionContext::minimal())
+            .getASTType();
+
+    param = {interfaceFromLowered, interfaceFromTy.isAddressOnly(SGF.F)
+                                       ? ParameterConvention::Indirect_In
+                                       : ParameterConvention::Direct_Owned};
+    auto resConv = interfaceToTy.isAddressOnly(SGF.F)
+                       ? ResultConvention::Indirect
+                       : ResultConvention::Owned;
+    results.clear();
+    results.push_back({interfaceToLowered, resConv});
+  }
+
+  auto thunkType = SILFunctionType::get(
+      genericSig, extInfo, SILCoroutineKind::None,
+      ParameterConvention::Direct_Unowned, {param}, /*yields*/ {}, results,
+      /*errorResult*/ std::nullopt, SubstitutionMap(), SubstitutionMap(), ctx);
+
+  SILFunction *thunk = SGM.getOrCreateConversionThunk(
+      thunkType, manglingFromType, manglingToType);
+
+  // Fill the body if it's newly created.
+  if (thunk->empty()) {
+    if (genericEnv)
+      thunk->setGenericEnvironment(genericEnv);
+
+    // Map types into the thunk's generic environment so that opened
+    // existential archetypes from the outer scope become archetypes of
+    // the thunk's own generic environment.
+    CanType thunkFromType = fromType;
+    CanType thunkToType = toType;
+    if (genericEnv) {
+      thunkFromType = genericEnv->mapTypeIntoEnvironment(manglingFromType)
+                          ->getCanonicalType();
+      thunkToType = genericEnv->mapTypeIntoEnvironment(manglingToType)
+                        ->getCanonicalType();
+    }
+
+    SILGenFunction thunkSGF(SGM, *thunk, SGF.FunctionDC);
+    auto thunkLoc = RegularLocation::getAutoGeneratedLocation();
+    buildValueConversionThunkBody(thunkSGF, thunkLoc, thunkFromType,
+                                  thunkToType);
+    SGM.emitLazyConformancesForFunction(thunk);
+  }
+
+  // Create a reference to the thunk.
+  auto thunkRef = SGF.B.createFunctionRef(loc, thunk);
+
+  if (hasArchetypes) {
+    // For generic thunks, partial_apply to capture type metadata.
+    return SGF.B.createPartialApply(loc, thunkRef, interfaceSubs,
+                                    ArrayRef<ManagedValue>{},
+                                    ParameterConvention::Direct_Guaranteed);
+  }
+
+  // For non-generic thunks, thin_to_thick_function to get a thick escaping
+  // function, then convert_escape_to_noescape.
+  auto escapingThickType =
+      thunkType->getWithExtInfo(thunkType->getExtInfo().withRepresentation(
+          SILFunctionTypeRepresentation::Thick));
+  auto thickRef = SGF.B.createThinToThickFunction(
+      loc, thunkRef, SILType::getPrimitiveObjectType(escapingThickType));
+  auto escapingMV = SGF.emitManagedRValueWithCleanup(thickRef);
+
+  auto noescapeType = escapingThickType->getWithExtInfo(
+      escapingThickType->getExtInfo().withNoEscape());
+  return SGF.B.createConvertEscapeToNoEscape(
+      loc, escapingMV, SILType::getPrimitiveObjectType(noescapeType));
+}
+
+RValue RValueEmitter::visitCollectionUpcastConversionExpr(
+    CollectionUpcastConversionExpr *E, SGFContext C) {
+  SILLocation loc = RegularLocation(E);
+  auto mv = SGF.emitRValueAsSingleValue(E->getSubExpr());
+  auto fromCollection = E->getSubExpr()->getType()->getCanonicalType();
+  auto toCollection = E->getType()->getCanonicalType();
+  return SGF.emitCollectionConversion(
+      loc, fromCollection, toCollection, mv,
+      SILGenFunction::CollectionCastKind::Upcast, C);
 }
 
 RValue
@@ -1902,6 +2256,7 @@ static ManagedValue emitCFunctionPointer(SILGenFunction &SGF,
           destFnType = origParamType.getClangType();
       }
     }
+    bool closureError = false;
     (void)emitAnyClosureExpr(
         SGF, semanticExpr, [&](AbstractClosureExpr *closure) {
           // Emit the closure body.
@@ -1911,10 +2266,13 @@ static ManagedValue emitCFunctionPointer(SILGenFunction &SGF,
                 AbstractionPattern(functionInfo.OrigType.getType(), destFnType);
             SGF.SGM.Types.withClosureTypeInfo(closure, functionInfo, [] {});
           }
-          SGF.SGM.emitClosure(closure, functionInfo);
+          closureError |= SGF.SGM.emitClosure(closure, functionInfo);
           loc = closure;
           return ManagedValue::forInContext();
         });
+    // If we had an error, bail with an undef.
+    if (closureError)
+      return SGF.emitUndef(SGF.getLoweredType(conversionExpr->getType()));
   } else {
     llvm_unreachable("c function pointer converted from a non-concrete decl ref");
   }
@@ -2188,14 +2546,14 @@ RValue RValueEmitter::visitFunctionConversionExpr(FunctionConversionExpr *e,
   CanAnyFunctionType destType =
       cast<FunctionType>(e->getType()->getCanonicalType());
 
-  // withoutActuallyDiscarding(_:do:) drops the exactly-once guarantee with a
+  // withoutActuallyDeiniting(_:do:) drops the exactly-once guarantee with a
   // single marked conversion.
-  if (e->isWithoutActuallyDiscarding()) {
+  if (e->isWithoutActuallyDeiniting()) {
     ManagedValue original = SGF.emitRValueAsSingleValue(e->getSubExpr());
     SILType resultType = SGF.getLoweredType(destType);
     SILValue result = SGF.B.createConvertFunction(
         e, original.forward(SGF), resultType,
-        ConvertFunctionInst::Kind::WithoutActuallyDiscarding);
+        ConvertFunctionInst::Kind::WithoutActuallyDeiniting);
     return RValue(SGF, e, SGF.emitManagedRValueWithCleanup(result));
   }
 
@@ -2364,6 +2722,7 @@ RValue RValueEmitter::visitFunctionConversionExpr(FunctionConversionExpr *e,
     return RValue(SGF, e, result);
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 RValue RValueEmitter::visitCovariantFunctionConversionExpr(
@@ -2590,7 +2949,8 @@ static RValue emitBoolLiteral(SILGenFunction &SGF, SILLocation loc,
                     ManagedValue::forObjectRValueWithoutOwnership(builtinBool),
                     builtinArgType);
 
-  PreparedArguments builtinArgs((AnyFunctionType::Param(builtinArgType)));
+  PreparedArguments builtinArgs(
+      (AnyFunctionType::Param::bodyAccess(builtinArgType)));
   builtinArgs.add(loc, std::move(builtinArg));
 
   auto result =
@@ -2913,6 +3273,25 @@ RValue RValueEmitter::visitMemberRefExpr(MemberRefExpr *e,
   // Any writebacks for this access are tightly scoped.
   FormalEvaluationScope scope(SGF);
 
+  // A noncopyable member read whose base is an opened existential must
+  // be borrowed so the access stays open across the uses.  Concrete and
+  // generic bases already emit the whole member chain as a single l-value, so
+  // they don't need this (and taking this path for them regresses the
+  // address-only move-checker's diagnostics).
+  if (e->getType()->isNoncopyable() &&
+      e->getBase()->getType()->getRValueType()->is<ExistentialArchetypeType>()) {
+    LValue lv = SGF.emitLValue(e, SGFAccessKind::BorrowedObjectRead);
+    ManagedValue mv = SGF.emitRawProjectedLValue(e, std::move(lv));
+
+    // If we got back a borrow (aka +0) because of a coroutine read
+    // accessor, defer the end_apply to the outer evaluation scope.
+    // Otherwise, we can end any other formal accesses now.
+    if (mv.isPlusZero())
+      std::move(scope).deferPop();
+
+    return RValue(SGF, e, mv);
+  }
+
   LValue lv = SGF.emitLValue(e, SGFAccessKind::OwnedObjectRead);
 
   // Otherwise, we can't load at +0 without further analysis, since the formal
@@ -2979,8 +3358,8 @@ RValue RValueEmitter::visitDynamicSubscriptExpr(
   Expr *IndexExpr = E->getArgs()->getUnaryExpr();
   assert(IndexExpr);
 
-  PreparedArguments IndexArgs(
-      FunctionType::Param(IndexExpr->getType()->getCanonicalType()));
+  PreparedArguments IndexArgs(FunctionType::Param::bodyAccess(
+      IndexExpr->getType()->getCanonicalType()));
   IndexArgs.add(E, SGF.emitRValue(IndexExpr));
 
   return SGF.emitDynamicSubscriptGetterApply(
@@ -3550,9 +3929,11 @@ RValue RValueEmitter::visitAbstractClosureExpr(AbstractClosureExpr *e,
 ManagedValue
 RValueEmitter::emitClosureReference(AbstractClosureExpr *e,
                                     const FunctionTypeInfo &contextInfo) {
-  // Emit the closure body.
-  SGF.SGM.emitClosure(e, contextInfo);
-
+  // Emit the closure body, bailing with an undef on failure.
+  if (SGF.SGM.emitClosure(e, contextInfo)) {
+    return SGF.emitUndef(
+        SILType::getPrimitiveObjectType(contextInfo.ExpectedLoweredType));
+  }
   // Generate the closure value (if any) for the closure expr's function
   // reference.
   SILLocation loc = e;
@@ -3585,8 +3966,8 @@ visitInterpolatedStringLiteralExpr(InterpolatedStringLiteralExpr *E,
       RValue interpolationCount =
           visit(E->getInterpolationCountExpr(), SGFContext());
       builderInitArgs.emplace(
-          {AnyFunctionType::Param(literalCapacity.getType()),
-           AnyFunctionType::Param(interpolationCount.getType())});
+          {AnyFunctionType::Param::bodyAccess(literalCapacity.getType()),
+           AnyFunctionType::Param::bodyAccess(interpolationCount.getType())});
       builderInitArgs.add(E, std::move(literalCapacity));
       builderInitArgs.add(E, std::move(interpolationCount));
       RValue subexpr_result = SGF.emitApplyAllocatingInitializer(
@@ -3611,7 +3992,8 @@ visitInterpolatedStringLiteralExpr(InterpolatedStringLiteralExpr *E,
   }
 
   PreparedArguments resultInitArgs;
-  resultInitArgs.emplace(AnyFunctionType::Param(interpolation.getType()));
+  resultInitArgs.emplace(
+      AnyFunctionType::Param::bodyAccess(interpolation.getType()));
   resultInitArgs.add(E, std::move(interpolation));
 
   return SGF.emitApplyAllocatingInitializer(
@@ -3773,7 +4155,8 @@ static PreparedArguments loadIndexValuesForKeyPathComponent(
   SmallVector<AnyFunctionType::Param, 8> indexParams;
   for (auto &elt : indexes) {
     // FIXME: Varargs?
-    indexParams.emplace_back(SGF.F.mapTypeIntoEnvironment(elt.first));
+    indexParams.push_back(AnyFunctionType::Param::bodyAccess(
+        SGF.F.mapTypeIntoEnvironment(elt.first)));
   }
   
   PreparedArguments indexValues(indexParams);
@@ -3995,7 +4378,7 @@ static SILFunction *getOrCreateKeyPathGetter(
   auto genericSig =
       genericEnv ? genericEnv->getGenericSignature().getCanonicalSignature()
                  : nullptr;
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
@@ -4094,7 +4477,7 @@ static SILFunction *getOrCreateKeyPathSetter(
   auto genericSig =
       genericEnv ? genericEnv->getGenericSignature().getCanonicalSignature()
                  : nullptr;
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
@@ -4233,7 +4616,7 @@ static SILFunction *getOrCreateKeyPathAppliedMethod(
   auto genericSig =
       genericEnv ? genericEnv->getGenericSignature().getCanonicalSignature()
                  : nullptr;
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
@@ -4306,7 +4689,7 @@ static SILFunction *getOrCreateUnappliedKeypathMethod(
   auto genericSig =
       genericEnv ? genericEnv->getGenericSignature().getCanonicalSignature()
                  : nullptr;
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
@@ -4404,7 +4787,7 @@ getOrCreateKeyPathEqualsAndHash(SILGenModule &SGM,
       genericEnv ? genericEnv->getGenericSignature().getCanonicalSignature()
                  : nullptr;
 
-  if (genericSig && genericSig->areAllParamsConcrete()) {
+  if (!genericSig.isEffectivelyGeneric()) {
     genericSig = nullptr;
     genericEnv = nullptr;
   }
@@ -4650,8 +5033,6 @@ getOrCreateKeyPathEqualsAndHash(SILGenModule &SGM,
         SubstitutionMap(), C);
 
     // Mangle the name of the thunk to see if we already created it.
-    SmallString<64> nameBuf;
-    
     auto name = Mangle::ASTMangler(SGM.getASTContext())
       .mangleKeyPathHashHelper(indexTypes, genericSig, expansion);
     SILGenFunctionBuilder builder(SGM);
@@ -4993,6 +5374,11 @@ KeyPathPatternComponent SILGenModule::emitKeyPathComponentForDecl(
         return false;
       }
 
+      // Declarations imported from Clang never have property descriptors.
+      if (baseDecl->hasClangNode()) {
+        return false;
+      }
+
       // Always-emit-into-client properties can't reliably refer to a property
       // descriptor that may not exist in older versions of their home dylib.
       // Their definition is also always entirely visible to clients so it isn't
@@ -5075,10 +5461,21 @@ KeyPathPatternComponent SILGenModule::emitKeyPathComponentForDecl(
       // For storage we reference by a property descriptor, the descriptor will
       // supply the settability if needed. We only reference it here if the
       // setter is public.
-      if (shouldUseExternalKeyPathComponent())
-        return storage->isSettableInSwift(useDC) &&
-               storage->isSetterAccessibleFrom(useDC);
-      return storage->isSettableInSwift(storage->getDeclContext());
+      bool isExternal = shouldUseExternalKeyPathComponent();
+      auto settableDC = isExternal ? useDC : storage->getDeclContext();
+
+      if (!storage->isSettableInSwift(settableDC))
+        return false;
+
+      bool emulatingSwift4_2 =
+          !getASTContext().isLanguageModeAtLeast(LanguageMode::v5);
+
+      // Check if the setter will be accessible from the use site. Exceptions:
+      // * Property descriptors need to describe the whole property
+      // * Swift 4.2 and earlier didn't check access (Sema will have emitted a
+      //   warning instead of an error)
+      return forPropertyDescriptor || (emulatingSwift4_2 && !isExternal) ||
+                storage->isSetterAccessibleFrom(useDC);
     };
 
     if (auto var = dyn_cast<VarDecl>(storage)) {
@@ -5111,6 +5508,13 @@ KeyPathPatternComponent SILGenModule::emitKeyPathComponentForDecl(
       if (canStorageUseStoredKeyPathComponent(var, expansion)) {
         return KeyPathPatternComponent::forStoredProperty(var, componentTy);
       }
+
+      // Makes e.g. `offset(of:)` work on a modern C array projection as though
+      // it were a stored property.
+      if (auto *stored = findStoredCArrayCounterpart(var))
+        if (canStorageUseStoredKeyPathComponent(stored, expansion))
+          return KeyPathPatternComponent::forStoredProperty(stored,
+                                                            componentTy);
 
       // We need thunks to bring the getter and setter to the right signature
       // expected by the key path runtime.
@@ -5553,7 +5957,7 @@ RValue RValueEmitter::visitCollectionExpr(CollectionExpr *E, SGFContext C) {
     return array;
 
   // Call the builtin initializer.
-  PreparedArguments args(AnyFunctionType::Param(E->getType()));
+  PreparedArguments args(AnyFunctionType::Param::bodyAccess(E->getType()));
   args.add(E, std::move(array));
 
   return SGF.emitApplyAllocatingInitializer(
@@ -5631,14 +6035,63 @@ computeNewSelfForRebindSelfInConstructorExpr(SILGenFunction &SGF,
                                              RebindSelfInConstructorExpr *E) {
   // Get newSelf, forward the cleanup for newSelf and clean everything else
   // up.
-  FormalEvaluationScope Scope(SGF);
-  ManagedValue newSelfWithCleanup =
-      SGF.emitRValueAsSingleValue(E->getSubExpr());
+  ManagedValue newSelfWithCleanup;
+  ManagedValue borrowedSelf;
+  {
+    FormalEvaluationScope Scope(SGF);
+    newSelfWithCleanup = SGF.emitRValueAsSingleValue(E->getSubExpr());
+
+    // The C++ constructor of a C++ foreign reference type only borrows 'self',
+    // so the original 'self' is still owned here.
+    if (SGF.isInitDelegationBorrowingSelf()) {
+      assert(SGF.SuperInitDelegationSelf && "super.init did not take self");
+      borrowedSelf = SGF.SuperInitDelegationSelf;
+    }
+  }
+
+  // The original 'self' was not backed by a ref count: the C++ constructor
+  // initialized it, and 'new self' carries the reference that it established.
+  // End the lifetime of the original 'self' without releasing it, since the box
+  // takes 'new self'. Do it once the arguments, which may borrow from it, are
+  // done.
+  if (borrowedSelf)
+    SGF.B.createEndLifetime(E, borrowedSelf);
 
   SGF.InitDelegationSelf = ManagedValue();
   SGF.SuperInitDelegationSelf = ManagedValue();
   SGF.InitDelegationLoc.reset();
   return newSelfWithCleanup;
+}
+
+bool SILGenFunction::isInitDelegationBorrowingSelf() const {
+  if (SelfInitDelegationState == NormalSelf || !InitDelegationLoc)
+    return false;
+  auto rebind = InitDelegationLoc->getAsASTNode<RebindSelfInConstructorExpr>();
+  if (!rebind)
+    return false;
+  // A `self.init` delegation calls the allocating entry point instead.
+  bool isChaining;
+  auto otherCtor = rebind->getCalledConstructor(isChaining)->getDecl();
+  return isChaining && SILDeclRef(otherCtor, SILDeclRef::Kind::Initializer)
+                           .asForeign(requiresForeignEntryPoint(otherCtor))
+                           .isCXXForeignReferenceInitializer();
+}
+
+/// Emit the builtin that points the C++ v-table pointers of \p self, a Swift
+/// subclass of a C++ foreign reference type, at the v-tables of its class.
+static void emitInitializeForeignReferenceSubclassVTables(SILGenFunction &SGF,
+                                                          SILLocation loc,
+                                                          ManagedValue self) {
+  auto &ctx = SGF.getASTContext();
+  auto builtinName = ctx.getIdentifier(getBuiltinName(
+      BuiltinValueKind::InitializeForeignReferenceSubclassVTables));
+  auto builtinDecl = cast<FuncDecl>(getBuiltinValueDecl(ctx, builtinName));
+  auto subs = SubstitutionMap::get(builtinDecl->getGenericSignature(),
+                                   {self.getType().getASTType()},
+                                   ArrayRef<ProtocolConformanceRef>{});
+  SGF.B.createBuiltin(loc, builtinName,
+                      SGF.getLoweredType(ctx.TheEmptyTupleType), subs,
+                      {self.getValue()});
 }
 
 RValue RValueEmitter::visitRebindSelfInConstructorExpr(
@@ -5648,7 +6101,7 @@ RValue RValueEmitter::visitRebindSelfInConstructorExpr(
   auto selfIfaceTy = ctorDecl->getDeclContext()->getSelfInterfaceType();
   auto selfTy = ctorDecl->mapTypeIntoEnvironment(selfIfaceTy);
 
-  bool isChaining; // Ignored
+  bool isChaining;
   auto *otherCtor = E->getCalledConstructor(isChaining)->getDecl();
   assert(otherCtor);
 
@@ -5725,6 +6178,16 @@ RValue RValueEmitter::visitRebindSelfInConstructorExpr(
     // type (or a derived class thereof). Only Objective-C classes can
     // violate this assumption.
     newSelf = SGF.B.createUncheckedRefCast(E, newSelf, destTy);
+  }
+
+  // The C++ base constructor of a Swift subclass of a C++ foreign reference
+  // type leaves the v-table pointers of 'self' pointing at the v-tables of the
+  // base class. Point them at the v-tables of this class.
+  if (isChaining) {
+    auto classDecl = ctorDecl->getDeclContext()->getSelfClassDecl();
+    if (classDecl && !classDecl->isForeignReferenceType() &&
+        classDecl->getForeignReferenceSuperclassOrSelf())
+      emitInitializeForeignReferenceSubclassVTables(SGF, E, newSelf);
   }
 
   // Forward or assign into the box depending on whether we actually consumed
@@ -6823,6 +7286,16 @@ void SILGenFunction::emitOpenExistentialExprImpl(
                              SGFAccessKind::BorrowedAddressRead);
       existentialValue = emitBorrowedLValue(load, std::move(lv));
     }
+    // Do the same for a reference to a locally-mutable parameter that is implicitly
+    // loaded from.
+    if (auto dr = dyn_cast<DeclRefExpr>(existentialExpr)) {
+      auto pd = dyn_cast<ParamDecl>(dr->getDecl());
+      if (pd && pd->getIntroducer() == VarDecl::Introducer::Var) {
+        LValue lv = emitLValue(dr,
+                               SGFAccessKind::BorrowedAddressRead);
+        existentialValue = emitBorrowedLValue(dr, std::move(lv));
+      }
+    }
   }
 
   if (!existentialValue) {
@@ -6877,7 +7350,13 @@ public:
     // and abort or we continue and destroy the ultimate reference.
     auto isEscaping = SGF.B.createDestroyNotEscapedClosure(
         l, v, DestroyNotEscapedClosureInst::WithoutActuallyEscaping);
-    SGF.B.createCondFail(l, isEscaping, "non-escaping closure has escaped");
+    // A trap needs its own line entry, which IRGen doesn't emit for a cleanup
+    // location. Keep pointing at the end of the scope, like the cleanup does.
+    RegularLocation trapLoc(l);
+    if (l.isASTNode())
+      trapLoc.pointToEnd();
+    SGF.B.createCondFail(trapLoc, isEscaping,
+                         "non-escaping closure has escaped");
   }
 
   void dump(SILGenFunction &) const override {
@@ -7814,10 +8293,12 @@ RValue RValueEmitter::visitCurrentContextIsolationExpr(
   if (isolation == ActorIsolation::ActorInstance) {
     auto ctor = dyn_cast<ConstructorDecl>(SGF.FunctionDC);
     if (ctor && ctor->isDesignatedInit() &&
-        isolation.getActorInstance() == ctor->getImplicitSelfDecl()) {
+        isolation.getActorInstance() == ctor->getImplicitSelfDecl() &&
+        E->getType()->getCanonicalType() ==
+            SILType::getOpaqueIsolationType(SGF.getASTContext()).getASTType()) {
       // If we are in an actor initializer that is isolated to self, the
       // current isolation is flow-sensitive; use that instead of the
-      // synthesized expression.
+      // synthesized expression if #isolation has type `(any Actor)?`.
       auto isolationValue =
         SGF.emitFlowSensitiveSelfIsolation(E, isolation);
       return RValue(SGF, E, isolationValue);

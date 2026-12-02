@@ -211,6 +211,11 @@ void printPrimitiveGenericTypeTraits(raw_ostream &os, ASTContext &astContext,
       return false;
     if (embedded)
       return true;
+    // A back-deployed type has availability going back past the deployment
+    // target, but the generated header refers to the OS's metadata for it, and
+    // that doesn't exist when the target's runtime is older.
+    if (nominal->isBackDeployedIntoClient())
+      return false;
     return AvailabilityRange::forDeploymentTarget(astContext)
         .isContainedIn(AvailabilityInference::availableRange(nominal));
   };
@@ -219,7 +224,17 @@ void printPrimitiveGenericTypeTraits(raw_ostream &os, ASTContext &astContext,
       supportedPrimitiveTypes.push_back(type);
   };
 
-  addIfAvailable(astContext.getNamedSwiftType(stdlibModule, "CChar32"));
+  if (Type unicode = astContext.getNamedSwiftType(stdlibModule, "Unicode")) {
+    if (auto *unicodeEnum = unicode->getEnumDecl()) {
+      for (auto *result :
+           unicodeEnum->lookupDirect(astContext.getIdentifier("Scalar"))) {
+        if (auto *scalarDecl = dyn_cast<StructDecl>(result)) {
+          addIfAvailable(scalarDecl->getDeclaredInterfaceType());
+          break;
+        }
+      }
+    }
+  }
 
   if (clangTI.hasInt128Type()) {
     addIfAvailable(astContext.getInt128Type());

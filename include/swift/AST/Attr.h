@@ -192,7 +192,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(AlignmentAttr, DeclAttribute, 32,
-      : NumPadBits,
       // The alignment value.
       Value : 32
     );
@@ -281,7 +280,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(AllowFeatureSuppressionAttr, DeclAttribute, 1+31,
-      : NumPadBits,
       Inverted : 1,
 
       NumFeatures : 31
@@ -293,6 +291,10 @@ protected:
 
     SWIFT_INLINE_BITFIELD(NonexhaustiveAttr, DeclAttribute, NumNonexhaustiveModeBits,
       mode : NumNonexhaustiveModeBits
+    );
+
+    SWIFT_INLINE_BITFIELD(CArrayProjectionAttr, DeclAttribute, 2,
+      projection : 2
     );
 
     SWIFT_INLINE_BITFIELD(COMAttr, DeclAttribute, 3,
@@ -827,7 +829,10 @@ public:
   : SemanticsAttr(Value, SourceLoc(), SourceRange(), Implicit) {}
 
   /// The semantics tag value.
-  const StringRef Value;
+  ///
+  /// The type checker can refine this, e.g., by adding the inferred kind of an
+  /// OS version query function.
+  StringRef Value;
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Semantics;
@@ -866,6 +871,71 @@ public:
   bool isEquivalent(const TargetAttr *other, Decl *attachedTo) const {
     return Value == other->Value;
   }
+};
+
+/// The `@_tailAllocated(counts: property, types: T...)` attribute on a class
+/// whose instances are allocated with tail-allocated elements. It names the
+/// types of the tail-allocated elements, in the order they are allocated, and a
+/// property holding their counts (an `Int`, or a tuple of one `Int` per type),
+/// so that the deallocation can name the tail elements the allocation had.
+class TailAllocatedAttr final : public DeclAttribute {
+  /// The element types as written; empty if the attribute was deserialized.
+  ArrayRef<TypeRepr *> TypeReprs;
+  /// The resolved element types, cached by ResolveTailAllocatedTypesRequest or
+  /// set by deserialization.
+  MutableArrayRef<Type> Types;
+  Identifier CountsName;
+  SourceLoc CountsNameLoc;
+  /// Loads the counts property of a deserialized attribute.
+  LazyMemberLoader *Resolver = nullptr;
+  uint64_t ResolverContextData = 0;
+
+  friend class ResolveTailAllocatedTypesRequest;
+  friend class TailAllocatedCountsDeclRequest;
+
+  TailAllocatedAttr(Identifier countsName, SourceLoc countsNameLoc,
+                    ArrayRef<TypeRepr *> typeReprs, MutableArrayRef<Type> types,
+                    SourceLoc atLoc, SourceRange range, bool implicit)
+      : DeclAttribute(DeclAttrKind::TailAllocated, atLoc, range, implicit),
+        TypeReprs(typeReprs), Types(types), CountsName(countsName),
+        CountsNameLoc(countsNameLoc) {}
+
+public:
+  /// Create the attribute as written in source.
+  static TailAllocatedAttr *createParsed(ASTContext &ctx, SourceLoc atLoc,
+                                         SourceRange range,
+                                         Identifier countsName,
+                                         SourceLoc countsNameLoc,
+                                         ArrayRef<TypeRepr *> typeReprs);
+
+  /// Create a deserialized attribute, whose counts property is loaded lazily.
+  static TailAllocatedAttr *create(ASTContext &ctx, Identifier countsName,
+                                   ArrayRef<Type> types, bool implicit,
+                                   LazyMemberLoader *resolver,
+                                   uint64_t resolverContextData);
+
+  ArrayRef<TypeRepr *> getTypeReprs() const { return TypeReprs; }
+  /// The element types, or null types if they haven't been resolved.
+  ArrayRef<Type> getTypes() const { return Types; }
+
+  /// The element types resolved in the context of \p owner, the class this
+  /// attribute is attached to. A type that failed to resolve is an error type.
+  ArrayRef<Type> getResolvedTypes(ClassDecl *owner) const;
+
+  Identifier getCountsName() const { return CountsName; }
+  SourceLoc getCountsNameLoc() const { return CountsNameLoc; }
+
+  /// The counts property of \p owner, the class this attribute is attached to:
+  /// the instance property with that name in \p owner or a superclass.
+  VarDecl *getCountsDecl(ClassDecl *owner) const;
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::TailAllocated;
+  }
+
+  UNIMPLEMENTED_CLONE(TailAllocatedAttr)
+
+  bool isEquivalent(const TailAllocatedAttr *other, Decl *attachedTo) const;
 };
 
 /// Defines the @_alignment attribute.
@@ -2038,8 +2108,8 @@ public:
   ValueDecl *getTargetFunctionDecl(const ValueDecl *forDecl) const;
 
   /// \p forDecl is the value decl that the attribute belongs to.
-  GenericSignature
-  getSpecializedSignature(const AbstractFunctionDecl *forDecl) const;
+  /// '@_specialize' is on functions; '@specialized' on functions and types.
+  GenericSignature getSpecializedSignature(const Decl *forDecl) const;
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Specialize ||
@@ -2158,6 +2228,55 @@ public:
                                 GenericSignature specializedSignature,
                                 DeclNameRef replacedFunction,
                                 LazyMemberLoader *resolver, uint64_t data);
+
+  /// A specialization of a member from a '@specialized' attribute on its type
+  /// or on an extension of it (see getTypeLevelSpecializations).
+  struct TypeLevelSpecialization {
+    GenericSignature signature;
+    bool exported;
+    /// The module of the attribute: the type's, or an extension's.
+    const ModuleDecl *module;
+  };
+
+  /// Get the specializations of \p member in \p result, from '@specialized' on
+  /// its type, or on an extension if exported. E.g. for 'Box.get()', with
+  /// '@specialized(exported: true, where T == Int) struct Box<T>' in module A
+  /// and '@specialized(exported: true, where T == UInt8) extension Box {}' in
+  /// module B: ('T == Int', exported, A) and ('T == UInt8', exported, B).
+  static void
+  getTypeLevelSpecializations(const AbstractFunctionDecl *member,
+                              SmallVectorImpl<TypeLevelSpecialization> &result);
+
+  /// Adds to \p result the specialized types, e.g. 'Box<Int>', one per
+  /// exported '@specialized' attribute on \p decl, a type or an extension of
+  /// one.
+  static void getExportedTypeSpecializations(const Decl *decl,
+                                             SmallVectorImpl<CanType> &result);
+
+  /// The module that owns the metadata of \p type, e.g. 'Box<Int>', if an
+  /// exported '@specialized' attribute declares it: the type's module, or that
+  /// of an extension with the attribute. None in regular Swift, whose runtime
+  /// instantiates generic metadata.
+  static ModuleDecl *getExportedTypeSpecializationOwner(CanType type);
+
+  /// Whether the metadata owner owns \p conformance's witness table, e.g. for
+  /// 'Box<Int>: P' when the type's module or the owner declares
+  /// 'extension Box: P'.
+  static bool
+  isExportedConformanceSpecialization(const ProtocolConformance *conformance);
+
+  /// Whether \p decl is a '@specialized' declaration without a body (a free
+  /// function or a member in an extension, in a source file): it names an
+  /// imported module's declaration instead of declaring one, e.g.:
+  ///   @specialized(exported: true, where T == Int)
+  ///   public func sum<T: FixedWidthInteger>(_ a: T, _ b: T) -> T
+  static bool isSpecializationDeclaration(const Decl *decl);
+
+  /// Adds to \p result the modules that \p module links (as
+  /// ModuleDecl::collectLinkLibraries), whose exported specializations it uses.
+  static void
+  getModulesWithUsedSpecializations(const ModuleDecl *module,
+                                    SmallVectorImpl<ModuleDecl *> &result);
 
   static bool classof(const DeclAttribute *DA) {
     return DA->getKind() == DeclAttrKind::Specialized;
@@ -3875,6 +3994,64 @@ public:
   }
 };
 
+/// Which of the C array projections the declaration in question belongs to.
+///
+/// This type is sometimes used to indicate which counterpart projections ought
+/// to be imported; in that context, \c Modern is a sentinel indicating that
+/// no C arrays are involved and no special behavior is needed. The order of
+/// the cases is significant for this type of logic.
+enum class CArrayProjection : uint8_t {
+  /// The modern projection, using an \c InlineArray . To avoid introducing
+  /// dependencies on \c InlineArray 's type metadata, a modern projection of a
+  /// \c VarDecl is always computed, never stored.
+  Modern = 0,
+  /// The legacy projection, using a homogeneous tuple.
+  Legacy = 1,
+  /// The hidden storage projection, using \c Builtin.FixedArray . Hidden
+  /// storage is used when a stored C array property has no legacy projection.
+  HiddenStorage = 2
+};
+
+StringRef getCArrayProjectionSpelling(CArrayProjection value);
+
+/// Indicates that the declaration contains an imported C array and therefore
+/// may be one of two projections.
+class CArrayProjectionAttr : public DeclAttribute {
+  ValueDecl *counterpart;
+
+public:
+  CArrayProjectionAttr(CArrayProjection projection, ValueDecl *counterpart)
+    : DeclAttribute(DeclAttrKind::CArrayProjection, SourceLoc(),
+                    SourceRange(), /*isImplicit=*/true),
+      counterpart(counterpart) {
+    Bits.CArrayProjectionAttr.projection = static_cast<uint8_t>(projection);
+  }
+
+  /// Which of the projections the attached declaration is.
+  CArrayProjection getProjection() const {
+    return static_cast<CArrayProjection>(Bits.CArrayProjectionAttr.projection);
+  }
+
+  /// The declaration that is the other half of this one's pair.
+  ValueDecl *getCounterpart() const {
+    return counterpart;
+  }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::CArrayProjection;
+  }
+
+  CArrayProjectionAttr *clone(ASTContext &ctx) const {
+    return new (ctx) CArrayProjectionAttr(getProjection(),
+                                          getCounterpart());
+  }
+
+  bool isEquivalent(const CArrayProjectionAttr *other,
+                    Decl *attachedTo) const {
+    return getProjection() == other->getProjection()
+              && getCounterpart() == other->getCounterpart();
+  }
+};
 
 /// Threading model for COM coclass, specified via `@com(threading:)`.
 //Must match COMThreadingModel in the COM module.
@@ -3950,6 +4127,35 @@ public:
 
   bool isEquivalent(const CallableAttr *other, Decl *attachedTo) const {
     return true;
+  }
+};
+
+/// The `@_scopeParams` attribute, which declares the explicit scope parameters
+/// of a function or type, e.g. `@_scopeParams(a, b)`.
+class ScopeParamsAttr : public DeclAttribute {
+  ScopeParamListRepr *Params;
+
+public:
+  ScopeParamsAttr(SourceLoc atLoc, SourceRange range,
+                  ScopeParamListRepr *params, bool implicit = false)
+      : DeclAttribute(DeclAttrKind::ScopeParams, atLoc, range, implicit),
+        Params(params) {}
+
+  ScopeParamListRepr *getParamList() const { return Params; }
+
+  static bool classof(const DeclAttribute *DA) {
+    return DA->getKind() == DeclAttrKind::ScopeParams;
+  }
+
+  ScopeParamsAttr *clone(ASTContext &ctx) const {
+    return new (ctx) ScopeParamsAttr(AtLoc, Range, Params, isImplicit());
+  }
+
+  bool isEquivalent(const ScopeParamsAttr *other, Decl *attachedTo) const {
+    return llvm::equal(Params->getParams(), other->Params->getParams(),
+                       [](Located<ScopeName> lhs, Located<ScopeName> rhs) {
+                         return lhs.Item == rhs.Item;
+                       });
   }
 };
 
@@ -4439,7 +4645,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(OpaqueReturnTypeOfTypeAttr, TypeAttribute, 32,
-      : NumPadBits,
       Index : 32
     );
 
@@ -4448,7 +4653,6 @@ protected:
     );
 
     SWIFT_INLINE_BITFIELD_FULL(ScopedTypeAttr, TypeAttribute, 32,
-      : NumPadBits,
       NumRestrictions : 32
     );
   } Bits;
@@ -4669,6 +4873,39 @@ public:
   ArrayRef<ScopeRestrictionRepr> getRestrictions() const {
     return getTrailingObjects(Bits.ScopedTypeAttr.NumRestrictions);
   }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
+/// The `@_accessScope` attribute, which binds the access of a parameter to a
+/// scope, e.g. `borrowing @_accessScope(s) [Int]`.
+class AccessScopeTypeAttr
+    : public SimpleTypeAttrWithArgs<TypeAttrKind::AccessScope> {
+  ScopeRepr Scope;
+
+public:
+  AccessScopeTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                      ScopeRepr scope)
+      : SimpleTypeAttr(atLoc, kwLoc, parens), Scope(scope) {}
+
+  ScopeRepr getScope() const { return Scope; }
+
+  void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
+};
+
+/// The `@_scopeParams` attribute on a function type, which declares its
+/// explicit scope parameters, e.g.
+/// `@_scopeParams(a) (@_scoped(a) Ref) -> @_scoped(a) Ref`.
+class ScopeParamsTypeAttr
+    : public SimpleTypeAttrWithArgs<TypeAttrKind::ScopeParams> {
+  ScopeParamListRepr *Params;
+
+public:
+  ScopeParamsTypeAttr(SourceLoc atLoc, SourceLoc kwLoc, SourceRange parens,
+                      ScopeParamListRepr *params)
+      : SimpleTypeAttr(atLoc, kwLoc, parens), Params(params) {}
+
+  ScopeParamListRepr *getParamList() const { return Params; }
 
   void printImpl(ASTPrinter &printer, const PrintOptions &options) const;
 };

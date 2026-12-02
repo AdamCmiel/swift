@@ -1527,7 +1527,8 @@ static ConstraintSystem::SolutionKind matchCallArguments(
           label = params[0].getLabel();
         }
 
-        AnyFunctionType::Param argument(elt.getType(), label);
+        auto argument =
+            AnyFunctionType::Param::bodyAccess(elt.getType(), label);
         synthesizedArgs.push_back(SynthesizedArg{i, argument});
         argsWithLabels.push_back(argument);
       }
@@ -2050,6 +2051,7 @@ public:
     case MatchKind::Conversion:
       return matchConversion();
     }
+    llvm_unreachable("covered switch");
   }
 
 private:
@@ -2167,7 +2169,7 @@ ConstraintSystem::matchTupleTypes(TupleType *tuple1, TupleType *tuple2,
   case ConstraintKind::Conjunction:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::KeyPath:
   case ConstraintKind::KeyPathApplication:
@@ -2532,7 +2534,7 @@ static bool matchFunctionRepresentations(FunctionType::ExtInfo einfo1,
   case ConstraintKind::Conjunction:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::KeyPath:
   case ConstraintKind::KeyPathApplication:
@@ -2704,7 +2706,8 @@ static bool fixMissingArguments(ConstraintSystem &cs, ASTNode anchor,
     if (auto *tuple = argType->getAs<TupleType>()) {
       args.pop_back();
       for (const auto &elt : tuple->getElements())
-        args.emplace_back(elt.getType(), elt.getName());
+        args.push_back(
+            AnyFunctionType::Param::bodyAccess(elt.getType(), elt.getName()));
 
       // If unpacking a tuple results in more arguments than parameters
       // it would be diagnosed as a general mismatch because it's unclear
@@ -2906,6 +2909,7 @@ matchFunctionThrowing(ConstraintSystem &cs,
     return ConstraintSystem::SolutionKind::Solved;
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Determines the types that \p kind of \p func1 and \p func2 depend on, with
@@ -2974,6 +2978,9 @@ ConstraintSystem::SolutionKind
 ConstraintSystem::matchFunctionExecutionSemantics(
     FunctionType *func1, FunctionType *func2, ConstraintKind kind,
     TypeMatchOptions flags, ConstraintLocatorBuilder locator) {
+  if (Options.contains(ConstraintSystemFlags::IgnoreExecutionSemanticsMismatch))
+    return SolutionKind::Solved;
+
   auto formUnsolved = [&]() {
     // If we're supposed to generate constraints, do so.
     if (flags.contains(TMF_GenerateConstraints)) {
@@ -3001,24 +3008,16 @@ ConstraintSystem::matchFunctionExecutionSemantics(
   auto inverses1 = getInverses(func1, dep1);
   auto inverses2 = getInverses(func2, dep2);
 
-  if (inverses1 != inverses2) {
-    // A conversion can suppress more invertible protocols, but never fewer.
-    if (kind < ConstraintKind::Subtype || !(inverses1 - inverses2).empty()) {
-      if (!shouldAttemptFixes())
-        return SolutionKind::Error;
+  // A conversion can suppress more invertible protocols, but never fewer.
+  if (inverses1 != inverses2 &&
+      (kind < ConstraintKind::Subtype || !(inverses1 - inverses2).empty())) {
+    if (!shouldAttemptFixes())
+      return SolutionKind::Error;
 
-      auto *fix = ExecutionSemanticsMismatch::create(
-          *this, func1, func2, getConstraintLocator(locator));
-      if (recordFix(fix, FixImpact::FunctionTypeMismatch))
-        return SolutionKind::Error;
-    }
-
-    // Score each invertible protocol that differs, so that overload
-    // resolution prefers the closest execution semantics.
-    auto difference = (inverses1 - inverses2);
-    difference.insertAll(inverses2 - inverses1);
-    increaseScore(SK_FunctionConversion, locator,
-                  std::distance(difference.begin(), difference.end()));
+    auto *fix = ExecutionSemanticsMismatch::create(
+        *this, func1, func2, getConstraintLocator(locator));
+    if (recordFix(fix, FixImpact::FunctionTypeMismatch))
+      return SolutionKind::Error;
   }
 
   return SolutionKind::Solved;
@@ -3412,7 +3411,7 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
   case ConstraintKind::Conjunction:
   case ConstraintKind::DynamicTypeOf:
   case ConstraintKind::EscapableFunctionOf:
-  case ConstraintKind::DiscardableFunctionOf:
+  case ConstraintKind::DeinitableFunctionOf:
   case ConstraintKind::OpenedExistentialOf:
   case ConstraintKind::KeyPath:
   case ConstraintKind::KeyPathApplication:
@@ -3487,7 +3486,7 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
     // If fixes are disabled let's do an easy thing and implode
     // tuple directly into parameters list.
     if (!shouldAttemptFixes()) {
-      params.emplace_back(input);
+      params.push_back(AnyFunctionType::Param::bodyAccess(input));
       return;
     }
 
@@ -3498,7 +3497,7 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
         LocatorPathElt::SynthesizedArgument(0));
     auto *typeVar = createTypeVariable(getConstraintLocator(argLoc),
                                        TVO_CanBindToNoEscape);
-    params.emplace_back(typeVar);
+    params.push_back(AnyFunctionType::Param::bodyAccess(typeVar));
     assignFixedType(typeVar, input);
   };
 
@@ -3551,8 +3550,7 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
           auto param = func1Params.front();
           auto label = func2Params.front().getLabel();
 
-          auto labeledParam = FunctionType::Param(param.getPlainType(), label,
-                                                  param.getParameterFlags());
+          auto labeledParam = param.getWithoutLabels().withLabel(label);
 
           func1Params.clear();
           func1Params.push_back(labeledParam);
@@ -3627,7 +3625,8 @@ ConstraintSystem::matchFunctionTypes(FunctionType *func1, FunctionType *func2,
         if (isSingleTupleParam(func1Params) &&
             func1Params[0].getOldType()->isVoid()) {
           if (func2Params.empty()) {
-            func2Params.emplace_back(getASTContext().TheEmptyTupleType);
+            func2Params.push_back(AnyFunctionType::Param::bodyAccess(
+                getASTContext().TheEmptyTupleType));
           }
         }
       }
@@ -5312,32 +5311,38 @@ repairViaOptionalUnwrap(ConstraintSystem &cs, Type fromType, Type toType,
   return true;
 }
 
-static bool repairArrayLiteralUsedAsDictionary(
-    ConstraintSystem &cs, Type arrayType, Type dictType,
+static bool repairMismatchedCollectionLiteral(
+    ConstraintSystem &cs, Type literalType, Type expectedType,
     ConstraintKind matchKind,
     SmallVectorImpl<RestrictionOrFix> &conversionsOrFixes,
     ConstraintLocator *loc) {
-  if (auto *fix = TreatArrayLiteralAsDictionary::attempt(cs, dictType,
-                                                         arrayType, loc)) {
-    // Ignore any attempts at promoting the value to an optional as even after
-    // stripping off all optionals above the underlying types won't match (array
-    // vs dictionary).
-    conversionsOrFixes.erase(
-        llvm::remove_if(conversionsOrFixes,
-                        [&](RestrictionOrFix &E) {
-                          if (auto restriction = E.getRestriction())
-                            return *restriction == ConversionRestrictionKind::
-                                                       ValueToOptional ||
-                                   *restriction == ConversionRestrictionKind::
-                                                       OptionalToOptional;
-                          return false;
-                        }),
-        conversionsOrFixes.end());
+  ContextualMismatch *fix =
+    TreatArrayLiteralAsDictionary::attempt(cs, expectedType, literalType, loc);
+  if (!fix)
+    fix = TreatArrayLiteralAsTuple::attempt(cs, expectedType, literalType, loc);
+  if (!fix)
+    fix = TreatTupleAsArrayLiteral::attempt(cs, expectedType, literalType, loc);
 
-    conversionsOrFixes.push_back(fix);
-    return true;
-  }
-  return false;
+  if (!fix)
+    return false;
+
+  // Ignore any attempts at promoting the value to an optional as even after
+  // stripping off all optionals above the underlying types won't match (array
+  // vs dictionary).
+  conversionsOrFixes.erase(
+      llvm::remove_if(conversionsOrFixes,
+                      [&](RestrictionOrFix &E) {
+                        if (auto restriction = E.getRestriction())
+                          return *restriction == ConversionRestrictionKind::
+                                                     ValueToOptional ||
+                                 *restriction == ConversionRestrictionKind::
+                                                     OptionalToOptional;
+                        return false;
+                      }),
+      conversionsOrFixes.end());
+
+  conversionsOrFixes.push_back(fix);
+  return true;
 }
 
 /// Let's check whether this is an out-of-order argument in binary
@@ -5464,6 +5469,14 @@ static bool repairOutOfOrderArgumentsInBinaryFunction(
   }
 
   return false;
+}
+
+/// Whether an inline array \p count can hold exactly \p numElements elements.
+/// The comparison is done on the full-width value so that negative or very
+/// large counts never compare equal after truncation.
+static bool inlineArrayCountMatches(IntegerType *count, unsigned numElements) {
+  auto value = count->getValue();
+  return !value.isNegative() && value == numElements;
 }
 
 /// Attempt to repair typing failures and record fixes if needed.
@@ -5731,9 +5744,9 @@ bool ConstraintSystem::repairFailures(
     return Type();
   };
 
-  if (repairArrayLiteralUsedAsDictionary(*this, lhs, rhs, matchKind,
-                                         conversionsOrFixes,
-                                         getConstraintLocator(locator)))
+  if (repairMismatchedCollectionLiteral(*this, lhs, rhs, matchKind,
+                                        conversionsOrFixes,
+                                        getConstraintLocator(locator)))
     return true;
 
   if (locator.endsWith<LocatorPathElt::ThrownErrorType>()) {
@@ -6423,7 +6436,9 @@ bool ConstraintSystem::repairFailures(
         // closure arguments).
         if (closureTy->getNumParams() == 0) {
           conversionsOrFixes.push_back(AddMissingArguments::create(
-              *this, {SynthesizedArg{0, AnyFunctionType::Param(lhs)}}, loc));
+              *this,
+              {SynthesizedArg{0, AnyFunctionType::Param::bodyAccess(lhs)}},
+              loc));
           break;
         }
 
@@ -6764,14 +6779,21 @@ bool ConstraintSystem::repairFailures(
       return true;
     }
 
-    if (hasAnyRestriction())
-      return false;
-
     if (isExpr<ArrayExpr>(anchor) || isExpr<DictionaryExpr>(anchor)) {
       // If we could record a generic arguments mismatch instead of this fix,
       // don't record a ContextualMismatch here.
       if (hasConversionOrRestriction(ConversionRestrictionKind::DeepEquality))
         break;
+
+      // If there are restrictions, let's add an element mismatch fix as an
+      // alternative to them. It would only be selected if none of the
+      // restrictions apply e.g. `let _: [Int?] = ["a"]`.
+      if (hasAnyRestriction()) {
+        conversionsOrFixes.push_back(
+            CollectionElementContextualMismatch::create(
+                *this, lhs, rhs, getConstraintLocator(locator)));
+        break;
+      }
 
       // We already have a fix for trying to initialize/assign an array literal
       // to a dictionary type. In this case elements mismatch only add extra
@@ -6790,11 +6812,10 @@ bool ConstraintSystem::repairFailures(
         if (auto inlineCount = rhs->castTo<StructType>()
                                    ->getGenericArgs()[0]
                                    ->getAs<IntegerType>()) {
-          if (inlineCount->getValue() != literalCount) {
+          if (!inlineArrayCountMatches(inlineCount, literalCount)) {
             conversionsOrFixes.push_back(
                 AllowInlineArrayLiteralCountMismatch::create(
-                    *this, inlineCount->getValue().getSExtValue(), literalCount,
-                    loc));
+                    *this, inlineCount, literalCount, loc));
             return true;
           }
         }
@@ -6804,6 +6825,9 @@ bool ConstraintSystem::repairFailures(
           *this, lhs, rhs, getConstraintLocator(locator)));
       break;
     }
+
+    if (hasAnyRestriction())
+      return false;
 
     // Drop the `tuple element` locator element so that all tuple element
     // mismatches within the same tuple type can be coalesced later.
@@ -6954,6 +6978,9 @@ bool ConstraintSystem::repairFailures(
   }
 
   case ConstraintLocator::ImplicitlyUnwrappedDisjunctionChoice: {
+    if (lhs->is<HoleType>() || rhs->is<HoleType>())
+      return true;
+
     // If this is an attempt to use readonly IUO as a destination
     // of an assignment e.g.
     //
@@ -7368,106 +7395,6 @@ static bool isDependentMemberTypeWithBaseThatContainsUnresolvedPackExpansions(
   });
 }
 
-/// Try implicit CGFloat conversion only if this is not:
-///     - an explicit call to a CGFloat initializer;
-///     - an explicit coercion;
-///     - a runtime type check (via `is` expression);
-///     - a checked or conditional cast;
-bool ConstraintSystem::isCGFloatDoubleConversionSupported(
-    ConstraintLocatorBuilder locator) {
-  if (getASTContext().TypeCheckerOpts.SolverEnablePromoteSupertypes) {
-    auto isCGFloatInit = [&]() {
-      auto *expr = locator.trySimplifyToExpr();
-
-      if (auto *call = dyn_cast_or_null<CallExpr>(expr)) {
-        if (auto *typeExpr = dyn_cast<TypeExpr>(call->getFn())) {
-          return getInstanceType(typeExpr)->isCGFloat();
-        }
-      }
-      return false;
-    };
-
-    auto anchor = locator.getAnchor();
-
-    auto isCoercionOrCast = [&]() {
-      // E.g. contextual conversion from coercion/cast
-      // to some other type.
-      if (!locator.endsWith<LocatorPathElt::CoercionOperand>())
-        return false;
-
-      return isExpr<CoerceExpr>(anchor) || isExpr<IsExpr>(anchor) ||
-             isExpr<ConditionalCheckedCastExpr>(anchor) ||
-             isExpr<ForcedCheckedCastExpr>(anchor);
-    };
-
-    return !isCGFloatInit() && !isCoercionOrCast();
-  } else {
-    // Look through all value-to-optional promotions to allow
-    // conversions like Double -> CGFloat?? and vice versa.
-    // T -> Optional<T>
-    if (locator.endsWith<LocatorPathElt::OptionalInjection>() ||
-        locator.endsWith<LocatorPathElt::GenericArgument>()) {
-      SmallVector<LocatorPathElt, 4> path;
-      auto anchor = locator.getLocatorParts(path);
-
-      // Drop all of the applied `value-to-optional` and
-      // `optional-to-optional` conversions.
-      path.erase(llvm::remove_if(
-                     path,
-                     [](const LocatorPathElt &elt) {
-                       return elt.is<LocatorPathElt::OptionalInjection>() ||
-                              elt.is<LocatorPathElt::GenericArgument>();
-                     }),
-                 path.end());
-
-      locator = getConstraintLocator(anchor, path);
-    }
-
-    // Support implicit Double<->CGFloat conversions only for
-    // something which could be directly represented in the AST
-    // e.g. argument-to-parameter, contextual conversions etc.
-    if (!locator.trySimplifyToExpr()) {
-      return false;
-    }
-
-    SmallVector<LocatorPathElt, 4> path;
-    auto anchor = locator.getLocatorParts(path);
-
-    // Try implicit CGFloat conversion only if:
-    // - This is not:
-    //     - an explicit call to a CGFloat initializer;
-    //     - an explicit coercion;
-    //     - a runtime type check (via `is` expression);
-    //     - a checked or conditional cast;
-    // - This is a first type such conversion is attempted for
-    //   for a given path (AST element).
-
-    auto isCGFloatInit = [&](ASTNode locator) {
-      if (auto *call = getAsExpr<CallExpr>(locator)) {
-        if (auto *typeExpr = dyn_cast<TypeExpr>(call->getFn())) {
-          return getInstanceType(typeExpr)->isCGFloat();
-        }
-      }
-      return false;
-    };
-
-    auto isCoercionOrCast = [](ASTNode anchor,
-                               ArrayRef<LocatorPathElt> path) {
-      // E.g. contextual conversion from coercion/cast
-      // to some other type.
-      if (!(path.empty() ||
-            path.back().is<LocatorPathElt::CoercionOperand>()))
-        return false;
-
-      return isExpr<CoerceExpr>(anchor) || isExpr<IsExpr>(anchor) ||
-             isExpr<ConditionalCheckedCastExpr>(anchor) ||
-             isExpr<ForcedCheckedCastExpr>(anchor);
-    };
-
-    return !isCGFloatInit(anchor) && !isCoercionOrCast(anchor, path);
-  }
-}
-
 ConstraintSystem::ImpliedResultConversionKind
 ConstraintSystem::getImpliedResultConversionKind(ConstraintLocator *locator) {
   if (locator->isLastElement<LocatorPathElt::ClosureResult>())
@@ -7745,7 +7672,7 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
     case ConstraintKind::Conjunction:
     case ConstraintKind::DynamicTypeOf:
     case ConstraintKind::EscapableFunctionOf:
-    case ConstraintKind::DiscardableFunctionOf:
+    case ConstraintKind::DeinitableFunctionOf:
     case ConstraintKind::OpenedExistentialOf:
     case ConstraintKind::KeyPath:
     case ConstraintKind::KeyPathApplication:
@@ -8083,7 +8010,20 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
           nominal1->getDecl() != nominal2->getDecl() &&
           ((nominal1->isCGFloat() || nominal2->isCGFloat()) &&
            (nominal1->isDouble() || nominal2->isDouble()))) {
-        if (isCGFloatDoubleConversionSupported(locator)) {
+        auto anchor = locator.getAnchor();
+
+        auto isCoercionOrCast = [&]() {
+          // E.g. contextual conversion from coercion/cast
+          // to some other type.
+          if (!locator.endsWith<LocatorPathElt::CoercionOperand>())
+            return false;
+
+          return isExpr<CoerceExpr>(anchor) || isExpr<IsExpr>(anchor) ||
+                 isExpr<ConditionalCheckedCastExpr>(anchor) ||
+                 isExpr<ForcedCheckedCastExpr>(anchor);
+        };
+
+        if (!isCoercionOrCast()) {
           conversionsOrFixes.push_back(
               desugar1->isCGFloat()
                   ? ConversionRestrictionKind::CGFloatToDouble
@@ -8448,13 +8388,10 @@ ConstraintSystem::matchTypes(Type type1, Type type2, ConstraintKind kind,
         // UnsafeMutablePointer can be converted from an inout reference to a
         // scalar or array.
         if (auto inoutType1 = dyn_cast<InOutType>(desugar1)) {
-          // With SubscriptParametersWithOwnership, a subscript index declared
-          // `inout` takes the exclusive access itself, and these implicit
-          // pointer conversions do not apply in that position.
-          bool inoutSubscriptArg =
-              getASTContext().LangOpts.hasFeature(
-                  Feature::SubscriptParametersWithOwnership) &&
-              isArgumentOfSubscript(locator);
+          // A subscript index declared `inout` takes the exclusive access
+          // itself, and these implicit pointer conversions do not apply in
+          // that position.
+          bool inoutSubscriptArg = isArgumentOfSubscript(locator);
           if (!isAutoClosureArgument && !inoutSubscriptArg) {
             auto inoutBaseType = getFixedTypeRecursive(
                 inoutType1->getInOutObjectType(), /*wantRValue=*/true);
@@ -9407,15 +9344,13 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyConformsToConstraint(
         return SolutionKind::Solved;
       }
 
-      unsigned inlineArrayCount = 0;
-      if (auto *intCount = inlineArrayCountParam->getAs<IntegerType>()) {
-        inlineArrayCount = intCount->getValue().getZExtValue();
-      } else {
+      auto *inlineArrayCount = inlineArrayCountParam->getAs<IntegerType>();
+      if (!inlineArrayCount)
         return SolutionKind::Error;
-      }
 
       // If the counts are already equal, '2' == '2', then we're done.
-      if (inlineArrayCount == arrayLiteral->getNumElements()) {
+      if (inlineArrayCountMatches(inlineArrayCount,
+                                  arrayLiteral->getNumElements())) {
         return SolutionKind::Solved;
       }
 
@@ -9759,6 +9694,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyTransitivelyConformsTo(
       case PTK_AutoreleasingUnsafeMutablePointer:
         llvm_unreachable("no implicit conversion");
       }
+      llvm_unreachable("covered switch");
     };
 
     // String -> UnsafePointer<Void>
@@ -10925,6 +10861,7 @@ performMemberLookup(ConstraintKind constraintKind, DeclNameRef memberName,
       case ExistentialMemberAccessLimitation::None:
         return false;
       }
+      llvm_unreachable("covered switch");
     };
 
     // Metatype extension members are only accessible on the protocol
@@ -12516,9 +12453,10 @@ bool ConstraintSystem::resolveClosure(TypeVariableType *typeVar,
         //   ...
         // }
         if (tuple->getNumElements() == inferredClosureType->getNumParams() &&
-            param.getParameterFlags().isNone()) {
+            param.getParameterFlags().isNone() && param.hasBodyAccess()) {
           const auto &elt = tuple->getElement(index);
-          return AnyFunctionType::Param(elt.getType(), elt.getName());
+          return AnyFunctionType::Param::bodyAccess(elt.getType(),
+                                                    elt.getName());
         }
 
         return std::nullopt;
@@ -13240,7 +13178,7 @@ ConstraintSystem::simplifyEscapableFunctionOfConstraint(
 }
 
 ConstraintSystem::SolutionKind
-ConstraintSystem::simplifyDiscardableFunctionOfConstraint(
+ConstraintSystem::simplifyDeinitableFunctionOfConstraint(
     Type type1, Type type2, TypeMatchOptions flags,
     ConstraintLocatorBuilder locator) {
   TypeMatchOptions subflags = getDefaultDecompositionOptions(flags);
@@ -13249,8 +13187,8 @@ ConstraintSystem::simplifyDiscardableFunctionOfConstraint(
   auto formUnsolved = [&] {
     if (flags.contains(TMF_GenerateConstraints)) {
       addUnsolvedConstraint(
-          Constraint::create(*this, ConstraintKind::DiscardableFunctionOf,
-                             type1, type2, getConstraintLocator(locator)));
+          Constraint::create(*this, ConstraintKind::DeinitableFunctionOf, type1,
+                             type2, getConstraintLocator(locator)));
       return SolutionKind::Solved;
     }
 
@@ -13264,7 +13202,7 @@ ConstraintSystem::simplifyDiscardableFunctionOfConstraint(
     // still type checks.
     auto semantics = fn2->getExtInfo().getExecutionSemantics();
     if (semantics != ExecutionSemantics::Once) {
-      if (recordFix(AllowNonExactlyOnceDiscardArgument::create(
+      if (recordFix(AllowNonExactlyOnceDeinitArgument::create(
                         *this, type2, getConstraintLocator(locator)),
                     FixImpact::TypeMismatch))
         return SolutionKind::Error;
@@ -13281,7 +13219,7 @@ ConstraintSystem::simplifyDiscardableFunctionOfConstraint(
     // Holes were already diagnosed elsewhere.
     if (type2->is<PlaceholderType>())
       return SolutionKind::Solved;
-    if (recordFix(AllowNonExactlyOnceDiscardArgument::create(
+    if (recordFix(AllowNonExactlyOnceDeinitArgument::create(
                       *this, type2, getConstraintLocator(locator)),
                   FixImpact::TypeMismatch))
       return SolutionKind::Error;
@@ -13404,7 +13342,7 @@ ConstraintSystem::simplifyKeyPathConstraint(
       // later form from this key path an implicit closure of the form
       // `{ root in root[keyPath: kp] }` so any conversions that are valid with
       // a source type of `(Root) -> Value` should be valid here too.
-      auto rootParam = AnyFunctionType::Param(rootTy);
+      auto rootParam = AnyFunctionType::Param::bodyAccess(rootTy);
       auto kpFnTy = FunctionType::get(rootParam, /* yields */ {}, valueTy,
                                       fnTy->getExtInfo());
 
@@ -13415,7 +13353,7 @@ ConstraintSystem::simplifyKeyPathConstraint(
       // let countKeyPath: (String...) -> Int = \.count
       // ```
       auto paramTy = fnTy->getParams()[0].getParameterType();
-      auto paramParam = AnyFunctionType::Param(paramTy);
+      auto paramParam = AnyFunctionType::Param::bodyAccess(paramTy);
       auto paramFnTy = FunctionType::get(paramParam, /* yields */ {},
                                          fnTy->getResult(), fnTy->getExtInfo());
 
@@ -13482,7 +13420,7 @@ ConstraintSystem::simplifyKeyPathConstraint(
       recordAnyTypeVarAsPotentialHole(valueTy);
 
       auto *expectedTy = FunctionType::get(
-          AnyFunctionType::Param(rootTy), /* yields */ {}, valueTy,
+          AnyFunctionType::Param::bodyAccess(rootTy), /* yields */ {}, valueTy,
           AnyFunctionType::ExtInfo());
       auto *fix = AllowMultiArgFuncKeyPathMismatch::create(
           *this, fnTy, expectedTy, getConstraintLocator(locator));
@@ -14366,7 +14304,8 @@ ConstraintSystem::simplifyDynamicCallableApplicableFnConstraint(
   // Create a type variable for the argument to the `dynamicallyCall` method.
   auto tvParam = createTypeVariable(loc, TVO_CanBindToNoEscape);
   AnyFunctionType *funcType = FunctionType::get(
-      {AnyFunctionType::Param(tvParam)}, /* yields */ {}, func1->getResult());
+      {AnyFunctionType::Param::bodyAccess(tvParam)}, /* yields */ {},
+      func1->getResult());
   addConstraint(ConstraintKind::DynamicCallableApplicableFunction,
                 funcType, tv, locator);
 
@@ -14595,8 +14534,9 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifySameShapeConstraint(
           SmallVector<SynthesizedArg> synthesizedArgs;
           for (unsigned i = 0, n = numParams - numArgs; i != n; ++i) {
             auto eltTy = shape2->castTo<PackType>()->getElementType(i);
-            synthesizedArgs.push_back(SynthesizedArg{
-                argLoc.getParamIdx(), AnyFunctionType::Param(eltTy)});
+            synthesizedArgs.push_back(
+                SynthesizedArg{argLoc.getParamIdx(),
+                               AnyFunctionType::Param::bodyAccess(eltTy)});
           }
 
           return recordShapeFix(
@@ -14609,7 +14549,8 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifySameShapeConstraint(
 
           for (unsigned i = 0, n = numArgs - numParams; i != n; ++i) {
             extraneousArgs.push_back(
-                {argIdx + i, AnyFunctionType::Param(ctx.TheEmptyTupleType)});
+                {argIdx + i,
+                 AnyFunctionType::Param::bodyAccess(ctx.TheEmptyTupleType)});
           }
 
           auto overload = findSelectedOverloadFor(getCalleeLocator(argListLoc));
@@ -15563,13 +15504,26 @@ ConstraintSystem::simplifyRestrictedConstraintImpl(
     ArrayRef<LocatorPathElt> path(originalPath);
     simplifyLocator(anchor, path, range);
 
-    if (!path.empty() &&
+    auto isCGFloatInit = [&]() {
+      if (auto *call = getAsExpr<CallExpr>(anchor)) {
+        if (auto *typeExpr = dyn_cast<TypeExpr>(call->getFn())) {
+          return getInstanceType(typeExpr)->isCGFloat();
+        }
+      }
+      return false;
+    };
+
+    // The proposal says we should not allow conversions in CGFloat argument
+    // position at all, but it slipped through because the locator was not
+    // simplified. Allow the old behavior by severely penalizing conversions
+    // in this position.
+    if (isCGFloatInit()) {
+      impact += 100;
+    } else if (!path.empty() &&
         (path.back().is<LocatorPathElt::GenericArgument>() ||
          path.back().is<LocatorPathElt::OptionalPayload>())) {
       impact += 11;
-    }
-
-    if (restriction == ConversionRestrictionKind::DoubleToCGFloat) {
+    } else if (restriction == ConversionRestrictionKind::DoubleToCGFloat) {
       if (path.empty() || llvm::all_of(path, [](const LocatorPathElt &elt) {
             return elt.is<LocatorPathElt::OptionalInjection>();
           })) {
@@ -16386,7 +16340,9 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
   case FixKind::IgnoreContextualType:
   case FixKind::IgnoreAssignmentDestinationType:
   case FixKind::AllowConversionThroughInOut:
-  case FixKind::IgnoreCollectionElementContextualMismatch: {
+  case FixKind::IgnoreCollectionElementContextualMismatch:
+  case FixKind::TreatArrayLiteralAsTuple:
+  case FixKind::TreatTupleAsArrayLiteral: {
     auto impact = FixImpact::Mismatch;
 
     auto locator = fix->getLocator();
@@ -16518,7 +16474,7 @@ ConstraintSystem::SolutionKind ConstraintSystem::simplifyFixConstraint(
   case FixKind::IgnoreInvalidPatternInExpr:
   case FixKind::IgnoreInvalidPlaceholder:
   case FixKind::IgnoreOutOfPlaceThenStmt:
-  case FixKind::AllowNonExactlyOnceDiscardArgument:
+  case FixKind::AllowNonExactlyOnceDeinitArgument:
   case FixKind::IgnoreMissingEachKeyword:
   case FixKind::TooManyDynamicMemberLookups:
   case FixKind::IgnoreNonMetatypeDynamicType:
@@ -16569,9 +16525,9 @@ ConstraintSystem::addConstraintImpl(ConstraintKind kind, Type first,
     return simplifyEscapableFunctionOfConstraint(first, second,
                                                  subflags, locator);
 
-  case ConstraintKind::DiscardableFunctionOf:
-    return simplifyDiscardableFunctionOfConstraint(first, second, subflags,
-                                                   locator);
+  case ConstraintKind::DeinitableFunctionOf:
+    return simplifyDeinitableFunctionOfConstraint(first, second, subflags,
+                                                  locator);
 
   case ConstraintKind::OpenedExistentialOf:
     return simplifyOpenedExistentialOfConstraint(first, second,
@@ -17137,8 +17093,8 @@ ConstraintSystem::simplifyConstraint(const Constraint &constraint) {
         constraint.getFirstType(), constraint.getSecondType(), std::nullopt,
         constraint.getLocator());
 
-  case ConstraintKind::DiscardableFunctionOf:
-    return simplifyDiscardableFunctionOfConstraint(
+  case ConstraintKind::DeinitableFunctionOf:
+    return simplifyDeinitableFunctionOfConstraint(
         constraint.getFirstType(), constraint.getSecondType(), std::nullopt,
         constraint.getLocator());
 
@@ -17301,7 +17257,6 @@ ConstraintSystem::simplifyConstraint(const Constraint &constraint) {
   case ConstraintKind::SyntacticElement:
     return simplifySyntacticElementConstraint(
         constraint.getSyntacticElement(), constraint.getElementContext(),
-        constraint.isDiscardedElement(),
         /*flags=*/std::nullopt, constraint.getLocator());
 
   case ConstraintKind::BindTupleOfFunctionParams:

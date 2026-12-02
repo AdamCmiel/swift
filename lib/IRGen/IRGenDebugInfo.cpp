@@ -98,15 +98,19 @@ class EqualUpToClangTypes
     : public CanTypeDifferenceVisitor<EqualUpToClangTypes> {
 public:
   bool visitDifferentTypeStructure(CanType t1, CanType t2) {
-#define COMPARE_UPTO_CLANG_TYPE(CLASS)                                         \
-  if (auto f1 = dyn_cast<CLASS>(t1)) {                                         \
-    auto f2 = cast<CLASS>(t2);                                                 \
-    return !f1->getExtInfo().isEqualTo(f2->getExtInfo(),                       \
-                                       /*useClangTypes*/ false);               \
-  }
-    COMPARE_UPTO_CLANG_TYPE(FunctionType);
-    COMPARE_UPTO_CLANG_TYPE(SILFunctionType);
-#undef COMPARE_UPTO_CLANG_TYPE
+    if (auto f1 = dyn_cast<FunctionType>(t1)) {
+      // Scopes aren't mangled.
+      auto extInfo1 = f1->getExtInfo().withScopeSignature(ScopeSignature());
+      auto extInfo2 =
+          cast<FunctionType>(t2)->getExtInfo().withScopeSignature(
+              ScopeSignature());
+      return !extInfo1.isEqualTo(extInfo2, /*useClangTypes*/ false);
+    }
+    if (auto f1 = dyn_cast<SILFunctionType>(t1)) {
+      auto f2 = cast<SILFunctionType>(t2);
+      return !f1->getExtInfo().isEqualTo(f2->getExtInfo(),
+                                         /*useClangTypes*/ false);
+    }
     return true;
   }
   bool check(Type t1, Type t2) {
@@ -196,6 +200,8 @@ class IRGenDebugInfoImpl : public IRGenDebugInfo {
   llvm::StringMap<llvm::TrackingMDNodeRef> RuntimeErrorFnCache;
   llvm::StringSet<> OriginallyDefinedInTypes;
   llvm::StringSet<> AnchoredTypeAliases;
+  /// The typealiases already visited by anchorTypeAliasesIn().
+  llvm::SmallPtrSet<TypeAliasType *, 16> VisitedTypeAliases;
   TrackingDIRefMap DIRefMap;
   TrackingDIRefMap InnerTypeCache;
   TrackingDIRefMap ExistentialTypeAliasMap;
@@ -301,9 +307,7 @@ public:
   /// Emit a dbg.declare at the current insertion point in Builder.
   void emitVariableDeclaration(IRBuilder &Builder,
                                ArrayRef<llvm::Value *> Storage,
-                               DebugTypeInfo Ty, const SILDebugScope *DS,
-                               std::optional<SILLocation> VarLoc,
-                               SILDebugVariable VarInfo,
+                               DebugTypeInfo Ty, SILDebugVariable VarInfo,
                                bool InCoroContext = false,
                                ArtificialKind = RealValue,
                                AddrDbgInstrKind = AddrDbgInstrKind::DbgDeclare);
@@ -353,10 +357,14 @@ public:
       return Cached;
     }
 
-    // If the source buffer is a macro, extract its full text.
+    // If the source buffer is a macro, extract its full text. Only do so on a
+    // DIFile cache miss, as the text is ignored on a hit and every distinct
+    // location could otherwise allocate another copy of the buffer.
     std::optional<StringRef> Source;
     bool ForceGeneratedSourceToDisk = Opts.DWARFVersion < 5;
-    if (!ForceGeneratedSourceToDisk) {
+    SmallString<128> Filename(
+        SM.getDisplayNameForLoc(SL, ForceGeneratedSourceToDisk));
+    if (!ForceGeneratedSourceToDisk && !getCachedFile(Filename)) {
       auto BufferID = SM.findBufferContainingLoc(SL);
       if (auto generatedInfo = SM.getGeneratedSourceInfo(BufferID)) {
         // We only care about macro expansion buffers,
@@ -392,8 +400,7 @@ public:
           }
       }
     }
-    Cached.File = getOrCreateFile(
-        SM.getDisplayNameForLoc(SL, ForceGeneratedSourceToDisk), Source);
+    Cached.File = getOrCreateFile(Filename, Source);
     std::tie(Cached.Line, Cached.Column) =
         SM.getPresumedLineAndColumnForLoc(SL);
     // When WinDbg finds two locations with the same line but different
@@ -601,25 +608,39 @@ private:
 
 #endif
 
-  llvm::DIFile *getOrCreateFile(StringRef Filename,
-                                std::optional<StringRef> Source) {
+  /// Return \p Filename, or the compiler-generated file name if it is empty.
+  static StringRef getFilenameOrCompilerGenerated(StringRef Filename) {
     if (Filename.empty())
-      Filename = SILLocation::getCompilerGeneratedLoc()->filename;
+      return SILLocation::getCompilerGeneratedLoc()->filename;
+    return Filename;
+  }
 
-    // Look in the cache first.
-    auto CachedFile = DIFileCache.find(Filename);
+  /// Return the cached DIFile for \p Filename, or null if there is none.
+  llvm::DIFile *getCachedFile(StringRef Filename) const {
+    auto CachedFile =
+        DIFileCache.find(getFilenameOrCompilerGenerated(Filename));
     if (CachedFile != DIFileCache.end()) {
       // Verify that the information still exists.
       if (llvm::Metadata *V = CachedFile->second)
         return cast<llvm::DIFile>(V);
     }
+    return nullptr;
+  }
+
+  llvm::DIFile *getOrCreateFile(StringRef Filename,
+                                std::optional<StringRef> Source) {
+    Filename = getFilenameOrCompilerGenerated(Filename);
+
+    // Look in the cache first.
+    if (llvm::DIFile *CachedFile = getCachedFile(Filename))
+      return CachedFile;
 
     // Detect the main file.
     StringRef MainFileName = MainFile->getFilename();
     if (MainFile && Filename.ends_with(MainFileName)) {
       SmallString<256> AbsThisFile, AbsMainFile;
       AbsThisFile = Filename;
-      llvm::sys::fs::make_absolute(AbsThisFile);
+      (void)SM.getFileSystem()->makeAbsolute(AbsThisFile);
       if (llvm::sys::path::is_absolute(MainFileName))
         AbsMainFile = MainFileName;
       else
@@ -1308,7 +1329,8 @@ private:
       NominalType *Type, NominalTypeDecl *Decl,
       llvm::DIScope *Scope, llvm::DIFile *File, unsigned Line,
       unsigned SizeInBits, unsigned AlignInBits, llvm::DINode::DIFlags Flags,
-      StringRef MangledName, llvm::DIType *SpecificationOf = nullptr) {
+      StringRef MangledName, llvm::DIType *SpecificationOf = nullptr,
+      llvm::DINodeArray Annotations = nullptr) {
     StringRef Name = Decl->getName().str();
     auto FwdDecl = createTemporaryReplaceableForwardDecl(
         Type, Scope, File, Line, SizeInBits, AlignInBits, Flags, MangledName,
@@ -1344,7 +1366,7 @@ private:
     llvm::DICompositeType *DITy = createStruct(
         Scope, Name, File, Line, SizeInBits, AlignInBits, Flags, MangledName,
         DBuilder.getOrCreateArray(Members), BoundParams, SpecificationOf,
-        /*Annotations=*/nullptr);
+        Annotations);
     return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
   }
 
@@ -1824,7 +1846,8 @@ private:
   createPointerSizedStruct(llvm::DIScope *Scope, StringRef Name,
                            llvm::DIFile *File, unsigned Line,
                            llvm::DINode::DIFlags Flags, StringRef MangledName,
-                           llvm::DIType *SpecificationOf = nullptr) {
+                           llvm::DIType *SpecificationOf = nullptr,
+                           llvm::DINodeArray Annotations = nullptr) {
     if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
       auto FwdDecl = DBuilder.createForwardDecl(
           llvm::dwarf::DW_TAG_structure_type, Name, Scope, File, Line,
@@ -1834,7 +1857,8 @@ private:
     } else {
       unsigned SizeInBits = CI.getTargetInfo().getPointerWidth(clang::LangAS::Default);
       return createOpaqueStruct(Scope, Name, File, Line, SizeInBits, 0, Flags,
-                                MangledName);
+                                MangledName, /*BoundParams=*/{},
+                                /*SpecificationOf=*/nullptr, Annotations);
     }
   }
 
@@ -1988,6 +2012,16 @@ private:
         MangledName);
 
     return DBuilder.replaceTemporary(std::move(FwdDecl), DITy);
+  }
+
+  /// Create a boolean annotation, which DWARF represents as a
+  /// DW_TAG_LLVM_annotation child of the annotated type.
+  llvm::MDNode *createFlagAnnotation(StringRef Name) {
+    llvm::Metadata *Ops[2] = {
+        llvm::MDString::get(IGM.getLLVMContext(), Name),
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
+            llvm::Type::getInt1Ty(IGM.getLLVMContext()), true))};
+    return llvm::MDNode::get(IGM.getLLVMContext(), Ops);
   }
 
   llvm::DICompositeType *
@@ -2157,12 +2191,13 @@ private:
     case TypeKind::BuiltinJob: {
       unsigned PtrSize =
           CI.getTargetInfo().getPointerWidth(clang::LangAS::Default);
-      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
+      bool CodeView = Opts.isDebugInfoCodeView();
+      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes || CodeView) {
         Flags |= llvm::DINode::FlagArtificial;
         llvm::DICompositeType *PTy = DBuilder.createStructType(
             Scope, MangledName, File, 0, PtrSize, 0, Flags, nullptr, nullptr,
-            llvm::dwarf::DW_LANG_Swift, nullptr, {}, nullptr,
-            NumExtraInhabitants);
+            llvm::dwarf::DW_LANG_Swift, nullptr,
+            CodeView ? MangledName : StringRef(), nullptr, NumExtraInhabitants);
         return PTy;
       }
       llvm::DIDerivedType *PTy = DBuilder.createPointerType(
@@ -2254,15 +2289,21 @@ private:
       }
 
       unsigned FwdDeclLine = 0;
+      llvm::DINodeArray Annotations = nullptr;
+      // Foreign reference types are mangled like C structs, so nothing else
+      // tells the debugger that their values are references.
+      if (Decl->isForeignReferenceType())
+        Annotations = DBuilder.getOrCreateArray(
+            {createFlagAnnotation("swift.ForeignReferenceType")});
       if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes) {
         if (ClassTy->isSpecialized())
           return createSpecializedStructOrClassType(
               ClassTy, Scope, L.File, L.Line, SizeInBits, AlignInBits,
               Flags, MangledName);
 
-        auto *DIType =
-            createStructType(ClassTy, Decl, Scope, File, L.Line, SizeInBits,
-                             AlignInBits, Flags, MangledName);
+        auto *DIType = createStructType(ClassTy, Decl, Scope, File, L.Line,
+                                        SizeInBits, AlignInBits, Flags,
+                                        MangledName, nullptr, Annotations);
         assert(DIType && "Unexpected null DIType!");
         assert(DIType && "createStructType should never return null!");
         auto SuperClassTy = ClassTy->getSuperclass();
@@ -2279,7 +2320,7 @@ private:
       }
       return createPointerSizedStruct(Scope, Decl->getNameStr(), L.File,
                                       FwdDeclLine, Flags, MangledName,
-                                      SpecificationOf);
+                                      SpecificationOf, Annotations);
     }
 
     case TypeKind::Existential: {
@@ -2356,11 +2397,7 @@ private:
       if (auto *PD = dyn_cast_or_null<ProtocolDecl>(Decl)) {
         SmallVector<llvm::Metadata *, 2> Annots;
         auto addFlag = [&](StringRef Name) {
-          llvm::Metadata *Ops[2] = {
-              llvm::MDString::get(IGM.getLLVMContext(), Name),
-              llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(
-                  llvm::Type::getInt1Ty(IGM.getLLVMContext()), true))};
-          Annots.push_back(llvm::MDNode::get(IGM.getLLVMContext(), Ops));
+          Annots.push_back(createFlagAnnotation(Name));
         };
 
         if (PD->isMarkerProtocol())
@@ -2406,8 +2443,10 @@ private:
 
     case TypeKind::Tuple: {
       // Tuples are also represented as structs.  Since tuples are ephemeral
-      // (not nominal) they don't have a source location.
-      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes)
+      // (not nominal) they don't have a source location. A tuple containing a
+      // pack expansion has no static element layout, so it stays opaque.
+      if (Opts.DebugInfoLevel > IRGenDebugInfoLevel::ASTTypes &&
+          !BaseTy->castTo<TupleType>()->containsPackExpansionType())
         return createTuple(DbgTy, Scope, SizeInBits, AlignInBits, Flags,
                            MangledName);
       else
@@ -2626,6 +2665,13 @@ private:
                  DbgTy.getType()->dump(llvm::dbgs()); llvm::dbgs() << "\n");
       MangledName = "<unknown>";
     }
+    // CodeView lowers a basic type to an unnamed simple type such as T_UINT8,
+    // and NativePDB only treats records with a Swift mangled unique name as
+    // Swift types. Emit the builtin as an opaque struct named by its mangling.
+    if (Opts.isDebugInfoCodeView())
+      return createOpaqueStruct(Scope, MangledName, File, 0, SizeInBits,
+                                AlignInBits, Flags, MangledName, {}, nullptr,
+                                nullptr, NumExtraInhabitants);
     return DBuilder.createBasicType(MangledName, SizeInBits, Encoding,
                                     llvm::DINode::FlagZero,
                                     NumExtraInhabitants);
@@ -2819,8 +2865,9 @@ private:
     if (!Ty || Opts.DebugInfoLevel < IRGenDebugInfoLevel::ASTTypes)
       return;
     Ty.findIf([&](Type T) -> bool {
+      // Mangling is expensive, so only mangle each alias once.
       auto *Alias = llvm::dyn_cast<TypeAliasType>(T.getPointer());
-      if (!Alias)
+      if (!Alias || !VisitedTypeAliases.insert(Alias).second)
         return false;
       DebugTypeInfo AliasDbgTy = DebugTypeInfo::getForwardDecl(Alias);
       // Dedup by the alias's mangled name.
@@ -3078,6 +3125,22 @@ private:
       // We can't use the empty type as an index into DenseMap.
       return createType(DbgTy, "", TheCU, MainFile);
 
+    // Tuples and metatypes can be described by their mangled name alone, even
+    // when they are emitted as a typedef of the canonical type or as a forward
+    // declaration. Emit the typealiases the name refers to, for the debugger to
+    // resolve them.
+    if (isa<TupleType, AnyMetatypeType>(DbgTy.getType()))
+      anchorTypeAliasesIn(DbgTy.getType());
+
+    // Only the complete type of a foreign reference type carries the
+    // annotation that tells the debugger its values are references, and it
+    // is always pointer-sized.
+    if (DbgTy.isForwardDecl())
+      if (auto *ClassTy = dyn_cast<ClassType>(DbgTy.getType()))
+        if (ClassTy->getDecl()->isForeignReferenceType())
+          DbgTy = DebugTypeInfo::getFromTypeInfo(
+              ClassTy, IGM.getTypeInfoForUnlowered(ClassTy), IGM);
+
     // Look in the cache first.
     if (auto *DITy = getTypeOrNull(DbgTy.getType())) {
       assert(sanityCheckCachedType(DbgTy, DITy));
@@ -3140,6 +3203,13 @@ private:
         StringRef Name;
         if (auto *AliasDecl = AliasTy->getDecl())
           Name = AliasDecl->getName().str();
+        if (!Name.empty() && Opts.isDebugInfoCodeView())
+          if (auto *DesugaredCTy = dyn_cast<llvm::DICompositeType>(Desugared))
+            if (!DesugaredCTy->getIdentifier().empty())
+              return createOpaqueStruct(
+                  updateScope(Scope, DbgTy), Name, MainFile, 0,
+                  Desugared->getSizeInBits(), Desugared->getAlignInBits(),
+                  Desugared->getFlags(), DesugaredCTy->getIdentifier());
         if (!Name.empty())
           return DBuilder.createTypedef(Desugared, Name, MainFile, 0,
                                         updateScope(Scope, DbgTy));
@@ -3640,7 +3710,6 @@ llvm::DINode::DIFlags IRGenDebugInfoImpl::getCallSiteRelatedAttrs() const {
   if (!Opts.DebugCallsiteInfo)
     return llvm::DINode::FlagZero;
 
-  auto SwiftLangOpts = IGM.Context.LangOpts;
   auto Loader = IGM.getSILModule().getASTContext().getClangModuleLoader();
   auto *Importer = static_cast<ClangImporter *>(&*Loader);
   auto &CGO = Importer->getCodeGenOpts();
@@ -3976,9 +4045,9 @@ bool IRGenDebugInfoImpl::buildDebugInfoExpression(
 
 void IRGenDebugInfoImpl::emitVariableDeclaration(
     IRBuilder &Builder, ArrayRef<llvm::Value *> Storage, DebugTypeInfo DbgTy,
-    const SILDebugScope *DS, std::optional<SILLocation> DbgInstLoc,
     SILDebugVariable VarInfo, bool InCoroContext,
     ArtificialKind Artificial, AddrDbgInstrKind AddrDInstrKind) {
+  const SILDebugScope *DS = VarInfo.Scope;
   assert(DS && "variable has no scope");
 
   if (Opts.DebugInfoLevel <= IRGenDebugInfoLevel::LineTables)
@@ -3990,7 +4059,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
 
   auto *Scope = dyn_cast_or_null<llvm::DILocalScope>(getOrCreateScope(DS));
   assert(Scope && "variable has no local scope");
-  auto DInstLoc = getStartLocation(DbgInstLoc);
+  auto VarLoc = getStartLocation(VarInfo.Loc);
 
   // FIXME: this should be the scope of the type's declaration.
   // If this is an argument, attach it to the current function scope.
@@ -4006,41 +4075,20 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
   if (VarInfo.Constant)
     DITy = DBuilder.createQualifiedType(llvm::dwarf::DW_TAG_const_type, DITy);
 
-  unsigned DInstLine = DInstLoc.Line;
-
   // Self is always an artificial argument, so are variables without location.
-  if (!DInstLine || (ArgNo > 0 && VarInfo.Name == IGM.Context.Id_self.str()))
+  if (!VarLoc.Line ||
+      (ArgNo > 0 && VarInfo.Name == IGM.Context.Id_self.str()))
     Artificial = ArtificialValue;
 
   llvm::DINode::DIFlags Flags = llvm::DINode::FlagZero;
   if (Artificial || DITy->isArtificial() || DITy == InternalType)
     Flags |= llvm::DINode::FlagArtificial;
 
-  // Create the descriptor for the variable.
-  unsigned DVarLine = DInstLine;
-  uint16_t DVarCol = DInstLoc.Column;
-  auto VarInfoLoc = VarInfo.Loc ? VarInfo.Loc : DbgInstLoc;
-  if (VarInfoLoc) {
-    auto VarLoc = VarInfoLoc->strippedForDebugVariable();
-    if (VarLoc != DbgInstLoc) {
-      auto DVarLoc = getStartLocation(VarLoc);
-      DVarLine = DVarLoc.Line;
-      DVarCol = DVarLoc.Column;
-    }
-  }
-  llvm::DIScope *VarScope = Scope;
-  if (ArgNo == 0 && VarInfo.Scope) {
-    if (auto *VS = dyn_cast_or_null<llvm::DILocalScope>(
-            getOrCreateScope(VarInfo.Scope))) {
-      VarScope = VS;
-    }
-  }
-
   // Get or create the DILocalVariable.
   llvm::DILocalVariable *Var;
   // VarInfo.Name points into tail-allocated storage in debug_value insns.
   llvm::StringRef UniqueName = VarNames.insert(VarInfo.Name).first->getKey();
-  VarID Key(VarScope, UniqueName, DVarLine, DVarCol);
+  VarID Key(Scope, UniqueName, VarLoc.Line, VarLoc.Column);
   auto CachedVar = LocalVarCache.find(Key);
   if (CachedVar != LocalVarCache.end()) {
     Var = cast<llvm::DILocalVariable>(CachedVar->second);
@@ -4051,9 +4099,9 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
     bool Preserve = true;
     if (ArgNo > 0)
       Var = DBuilder.createParameterVariable(
-          VarScope, VarInfo.Name, ArgNo, Unit, DVarLine, DITy, Preserve, Flags);
+          Scope, VarInfo.Name, ArgNo, Unit, VarLoc.Line, DITy, Preserve, Flags);
     else
-      Var = DBuilder.createAutoVariable(VarScope, VarInfo.Name, Unit, DVarLine,
+      Var = DBuilder.createAutoVariable(Scope, VarInfo.Name, Unit, VarLoc.Line,
                                         DITy, Preserve, Flags);
     LocalVarCache.insert({Key, llvm::TrackingMDNodeRef(Var)});
   }
@@ -4110,9 +4158,6 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
   for (llvm::Value *Piece : Storage) {
     SmallVector<uint64_t, 3> Operands;
 
-    if (DbgTy.getType()->isForeignReferenceType())
-      Operands.push_back(llvm::dwarf::DW_OP_deref);
-
     if (IsPiece) {
       // Advance the offset for the next piece.
       OffsetInBits += SizeInBits;
@@ -4145,7 +4190,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
     DIExpr = appendDIExpression(DIExpr, Fragment, IsFirstAndOnlyPiece);
     if (DIExpr)
       emitDbgIntrinsic(
-          Builder, Piece, Var, DIExpr, DInstLine, DInstLoc.Column, Scope, DS,
+          Builder, Piece, Var, DIExpr, VarLoc.Line, VarLoc.Column, Scope, DS,
           InCoroContext, AddrDInstrKind);
   }
 
@@ -4155,7 +4200,7 @@ void IRGenDebugInfoImpl::emitVariableDeclaration(
     if (auto *DIExpr =
             appendDIExpression(DBuilder.createExpression(), NoFragment, false))
       emitDbgIntrinsic(Builder, llvm::ConstantInt::get(IGM.Int64Ty, 0), Var,
-                       DIExpr, DInstLine, DInstLoc.Column, Scope, DS,
+                       DIExpr, VarLoc.Line, VarLoc.Column, Scope, DS,
                        InCoroContext, AddrDInstrKind);
   }
 }
@@ -4376,7 +4421,7 @@ void IRGenDebugInfoImpl::emitDbgIntrinsic(
 
   // Insert a dbg.value at the current insertion point.
   if (isa<llvm::Argument>(Storage) && !Var->getArg()) {
-    const auto InsertPt = ParentBlock->getFirstNonPHIOrDbg();
+    const auto InsertPt = ParentBlock->getFirstNonPHIOrPseudoProbe();
     if (InsertPt != ParentBlock->end()) {
       // SelectionDAGISel only generates debug info for a dbg.value
       // that is associated with a llvm::Argument if either its !DIVariable
@@ -4451,8 +4496,8 @@ void IRGenDebugInfoImpl::emitTypeMetadata(IRGenFunction &IGF,
       getMetadataType(Name)->getDeclaredInterfaceType().getPointer(),
       Size(PtrWidthInBits / 8),
       Alignment(CI.getTargetInfo().getPointerAlign(clang::LangAS::Default)));
-  emitVariableDeclaration(IGF.Builder, Metadata, DbgTy, IGF.getDebugScope(),
-                          {}, {OS.str().str(), 0, false},
+  emitVariableDeclaration(IGF.Builder, Metadata, DbgTy,
+                          {OS.str().str(), 0, false, {}, {}, DS},
                           /*InCoroContext=*/IGF.isAsync(),
                           ArtificialValue);
 }
@@ -4472,9 +4517,9 @@ void IRGenDebugInfoImpl::emitPackCountParameter(IRGenFunction &IGF,
                                        IGM.getSwiftModule()->getASTContext());
   auto &TI = IGM.getTypeInfoForUnlowered(IntTy);
   auto DbgTy = *CompletedDebugTypeInfo::getFromTypeInfo(IntTy, TI, IGM);
-  emitVariableDeclaration(
-      IGF.Builder, Metadata, DbgTy, IGF.getDebugScope(), {}, VarInfo,
-      /*InCoroContext=*/IGF.isAsync(), ArtificialValue);
+  VarInfo.Scope = DS;
+  emitVariableDeclaration(IGF.Builder, Metadata, DbgTy, VarInfo,
+                          /*InCoroContext=*/IGF.isAsync(), ArtificialValue);
 }
 
 } // anonymous namespace
@@ -4565,11 +4610,10 @@ void IRGenDebugInfo::emitOutlinedFunction(IRBuilder &Builder,
 }
 void IRGenDebugInfo::emitVariableDeclaration(
     IRBuilder &Builder, ArrayRef<llvm::Value *> Storage, DebugTypeInfo Ty,
-    const SILDebugScope *DS, std::optional<SILLocation> VarLoc,
     SILDebugVariable VarInfo, bool InCoroContext,
     ArtificialKind Artificial, AddrDbgInstrKind AddrDInstKind) {
   static_cast<IRGenDebugInfoImpl *>(this)->emitVariableDeclaration(
-      Builder, Storage, Ty, DS, VarLoc, VarInfo, InCoroContext, Artificial,
+      Builder, Storage, Ty, VarInfo, InCoroContext, Artificial,
       AddrDInstKind);
 }
 

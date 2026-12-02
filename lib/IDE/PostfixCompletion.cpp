@@ -110,6 +110,7 @@ static bool isFullyAppliedFunctionRef(const Solution &S,
     // All argument lists have been applied.
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 void PostfixCompletionCallback::sawSolutionImpl(
@@ -277,8 +278,7 @@ getOperatorCompletionTypes(DeclContext *DC, Type LHSType, OperatorDecl *Op) {
     llvm_unreachable("unexpected operator kind");
   }
 
-  auto target = SyntacticElementTarget(OpCallExpr, DC, CTP_Unused, Type(),
-                                       /*isDiscarded*/ true);
+  auto target = SyntacticElementTarget(OpCallExpr, DC, CTP_Unused, Type());
   if (CS.preCheckTarget(target))
     return {};
   if (CS.generateConstraints(target))

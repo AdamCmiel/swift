@@ -16,6 +16,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "swift/AST/ASTContext.h"
+#include "swift/AST/Attr.h"
 #include "swift/AST/Decl.h"
 #include "swift/AST/DiagnosticEngine.h"
 #include "swift/AST/GenericEnvironment.h"
@@ -654,7 +655,7 @@ void IRGenModule::emitRuntimeRegistration() {
     llvm::BasicBlock::iterator IP = EntryBB->getFirstInsertionPt();
     IRBuilder Builder(getLLVMContext(),
                       DebugInfo && !Context.LangOpts.DebuggerSupport);
-    Builder.llvm::IRBuilderBase::SetInsertPoint(EntryBB, IP);
+    Builder.llvm::IRBuilderBase::SetInsertPoint(IP);
     if (DebugInfo && !Context.LangOpts.DebuggerSupport)
       DebugInfo->setEntryPointLoc(Builder);
     Builder.CreateCall(fnTy, RegistrationFunction, {});
@@ -1242,6 +1243,19 @@ void IRGenerator::emitGlobalTopLevel(
   for (auto &directive: linkerDirectives) {
     createLinkerDirectiveVariable(*PrimaryIGM, directive);
   }
+
+  // In Embedded Swift, emit the metadata of exported type specializations, so
+  // that clients reference it instead of emitting their own copy.
+  if (SIL.getASTContext().LangOpts.hasFeature(Feature::Embedded)) {
+    auto &silModule = PrimaryIGM->getSILModule();
+    for (CanType type : silModule.getExportedTypeSpecializations()) {
+      // Queue the metadata as if it were used.
+      if (type->getClassDecl())
+        noteUseOfSpecializedClassMetadata(type);
+      else
+        noteUseOfSpecializedValueMetadata(type);
+    }
+  }
   for (SILGlobalVariable &v : PrimaryIGM->getSILModule().getSILGlobals()) {
     if (isLazilyEmittedGlobalVariable(v, PrimaryIGM->getSILModule()))
       continue;
@@ -1625,6 +1639,11 @@ bool IRGenerator::hasLazyMetadata(TypeDecl *type) {
 
   auto canBeLazy = [&]() -> bool {
     auto *dc = type->getDeclContext();
+    // A back-deployed type from another module is emitted wherever it is used.
+    if (auto nominal = dyn_cast<NominalTypeDecl>(type))
+      if (nominal->isBackDeployedIntoClient())
+        return true;
+
     if (isa<ClangModuleUnit>(dc->getModuleScopeContext())) {
       if (auto nominal = dyn_cast<NominalTypeDecl>(type)) {
         return requiresForeignTypeMetadata(nominal);
@@ -1638,6 +1657,12 @@ bool IRGenerator::hasLazyMetadata(TypeDecl *type) {
         return false;
 
       if (isa<ClassDecl>(type) || isa<ProtocolDecl>(type))
+        return false;
+
+      // The generated C++ header references the metadata of the structs and
+      // enums it prints.
+      if (isa<StructDecl, EnumDecl>(type) &&
+          SILDeclRef::declMayBePrintedInCxxHeader(type, SIL))
         return false;
 
       switch (type->getEffectiveAccess()) {
@@ -1664,19 +1689,52 @@ bool IRGenerator::hasLazyMetadata(TypeDecl *type) {
   return isLazy;
 }
 
+bool IRGenerator::mayDispatchFromCxxHeader(SILDeclRef method) {
+  if (!SIL.getOptions().CxxHeaderMinAccess)
+    return false;
+  if (!CxxHeaderDispatchedMethods) {
+    CxxHeaderDispatchedMethods.emplace();
+    for (auto *vtable : SIL.getVTables()) {
+      for (auto &entry : vtable->getEntries()) {
+        if (entry.getMethod().mayBeCalledFromCxxHeader(SIL) ||
+            entry.getImplementation()->getDeclRef().mayBeCalledFromCxxHeader(
+                SIL))
+          CxxHeaderDispatchedMethods->insert(entry.getMethod());
+      }
+    }
+  }
+  return method.mayBeCalledFromCxxHeader(SIL) ||
+         CxxHeaderDispatchedMethods->contains(method);
+}
+
 void IRGenerator::noteUseOfClassMetadata(CanType classType) {
   if (LazilyEmittedClassMetadata.insert(classType.getPointer()).second) {
     LazyClassMetadata.push_back(classType);
   }
 }
 
+/// Whether another module owns \p type's metadata.
+static bool isExportedTypeSpecializationOfOtherModule(IRGenerator &IRGen,
+                                                      CanType type) {
+  auto *owner = SpecializedAttr::getExportedTypeSpecializationOwner(type);
+  return owner && owner != IRGen.SIL.getSwiftModule();
+}
+
 void IRGenerator::noteUseOfSpecializedClassMetadata(CanType classType) {
+  // Don't queue it for emission into this module if another module owns it;
+  // this module only references it.
+  if (isExportedTypeSpecializationOfOtherModule(*this, classType))
+    return;
   if (LazilyEmittedSpecializedMetadata.insert(classType.getPointer()).second) {
     LazySpecializedClassMetadata.push_back(classType);
   }
 }
 
 void IRGenerator::noteUseOfSpecializedValueMetadata(CanType valueType) {
+  // Don't queue it for emission into this module if another module owns it;
+  // this module only references it.
+  if (isExportedTypeSpecializationOfOtherModule(*this, valueType))
+    return;
   if (LazilyEmittedSpecializedMetadata.insert(valueType.getPointer()).second) {
     LazySpecializedValueMetadata.push_back(valueType);
   }
@@ -2471,6 +2529,16 @@ static IRLinkage getIRLinkage(StringRef name, const UniversalLinkageInfo &info,
   llvm_unreachable("bad SIL linkage");
 }
 
+/// Weak, so that two modules that export the same specialization of another
+/// module's function or type link without errors.
+static void makeWeakIfExportedSpecialization(IRLinkage &IRL,
+                                             const LinkEntity &entity,
+                                             ModuleDecl *swiftModule) {
+  if (IRL.Linkage == llvm::GlobalValue::ExternalLinkage &&
+      entity.isWeakExportedSpecialization(swiftModule))
+    IRL.Linkage = llvm::GlobalValue::WeakODRLinkage;
+}
+
 /// Given that we're going to define a global value but already have a
 /// forward-declaration of it, update its linkage.
 void irgen::updateLinkageForDefinition(IRGenModule &IGM,
@@ -2491,6 +2559,7 @@ void irgen::updateLinkageForDefinition(IRGenModule &IGM,
                    linkInfo, entity.getLinkage(ForDefinition), ForDefinition,
                    weakImported, isKnownLocal, entity.hasNonUniqueDefinition(),
                    entity.privateMeansPrivate());
+  makeWeakIfExportedSpecialization(IRL, entity, IGM.getSwiftModule());
   ApplyIRLinkage(IRL).to(global);
 
   LinkInfo link = LinkInfo::get(IGM, entity, ForDefinition);
@@ -2563,6 +2632,8 @@ LinkInfo LinkInfo::get(const UniversalLinkageInfo &linkInfo,
       result.Name, linkInfo, linkage, isDefinition,
       weakImported, isKnownLocal, entity.hasNonUniqueDefinition(),
       entity.privateMeansPrivate());
+  if (isDefinition)
+    makeWeakIfExportedSpecialization(result.IRL, entity, swiftModule);
   result.ForDefinition = isDefinition;
   return result;
 }
@@ -2825,6 +2896,23 @@ void IRGenModule::emitGlobalDecl(Decl *D) {
   llvm_unreachable("bad decl kind!");
 }
 
+void IRGenModule::overrideLinkageForWeakLinkedClangDecl(
+    llvm::GlobalValue *global, const ModuleDecl *declModule,
+    llvm::GlobalValue::LinkageTypes linkage) {
+  // FIXME: We should be able to set the linkage unconditionally here but
+  //        some fixes are needed for Cxx interop.
+  if (!getSwiftModule()->isImportedAsWeakLinked(declModule))
+    return;
+
+  global->setLinkage(linkage);
+
+  // Clang may have assumed that the declaration is DSO-local based on the
+  // linkage it computed, but a weak reference may resolve to null, which is
+  // outside of the current DSO.
+  if (global->hasExternalWeakLinkage())
+    global->setDSOLocal(false);
+}
+
 Address IRGenModule::getAddrOfSILGlobalVariable(SILGlobalVariable *var,
                                                 const TypeInfo &ti,
                                                 ForDefinition_t forDefinition) {
@@ -2835,16 +2923,9 @@ Address IRGenModule::getAddrOfSILGlobalVariable(SILGlobalVariable *var,
     auto addr = getAddrOfClangGlobalDecl(cast<clang::VarDecl>(clangDecl),
                                          forDefinition);
 
-    // Override the linkage computed by Clang if the decl is from another
-    // module that imported @_weakLinked.
-    //
-    // FIXME: We should be able to set the linkage unconditionally here but
-    //        some fixes are needed for Cxx interop.
-    if (auto globalVar = dyn_cast<llvm::GlobalVariable>(addr)) {
-      auto varModule = var->getDecl()->getModuleContext();
-      if (getSwiftModule()->isImportedAsWeakLinked(varModule))
-        globalVar->setLinkage(link.getLinkage());
-    }
+    if (auto globalVar = dyn_cast<llvm::GlobalVariable>(addr))
+      overrideLinkageForWeakLinkedClangDecl(
+          globalVar, var->getDecl()->getModuleContext(), link.getLinkage());
 
     // If we're not emitting this to define it, make sure we cast it to the
     // right type.
@@ -2948,11 +3029,7 @@ Address IRGenModule::getAddrOfSILGlobalVariable(SILGlobalVariable *var,
     if (!forDefinition)
       gvar->setComdat(nullptr);
 
-    // Mark as llvm.used if @used, set section if @section
-    if (var->markedAsUsed())
-      addUsedGlobal(gvar);
-    else if (var->shouldBePreservedForDebugger() && forDefinition) 
-      addUsedGlobal(gvar);
+    // Set section if @section.
     if (!var->section().empty())
       gvar->setSection(var->section());
   }
@@ -2960,6 +3037,12 @@ Address IRGenModule::getAddrOfSILGlobalVariable(SILGlobalVariable *var,
     if (const ExposeAttr *expose = var->getWasmExposeAttr())
       gvar->addAttribute("wasm-export-name",
                          expose->Name.empty() ? gvar->getName() : expose->Name);
+    // llvm.used only allows definitions, so only add declarations
+    // when we're actually emitting the definition.
+    if (var->markedAsUsed())
+      addUsedGlobal(gvar);
+    else if (var->shouldBePreservedForDebugger())
+      addUsedGlobal(gvar);
     if (initVal) {
       gvar->setInitializer(initVal);
       if (var->isLet() &&
@@ -3584,12 +3667,15 @@ llvm::Constant *swift::irgen::emitCXXConstructorThunkIfNeeded(
   llvm::FunctionType *ctorFnType =
       cast<llvm::FunctionType>(clangFunc->getValueType());
 
+  // Mirror C++ value-initialization, which zero-initializes the object first
+  // only if its default constructor is not user-provided.
+  bool zeroInitialize = ctor->isDefaultConstructor() && !ctor->isUserProvided();
+
   // Only need a thunk if either:
   // 1. The calling conventions do not match, and we need to pass arguments
   //    differently.
-  // 2. This is a default constructor, and we need to zero the backing memory of
-  //    the struct.
-  if (assumedFnType == ctorFnType && !ctor->isDefaultConstructor()) {
+  // 2. We need to zero the backing memory of the struct.
+  if (assumedFnType == ctorFnType && !zeroInitialize) {
     return ctorAddress;
   }
 
@@ -3635,7 +3721,7 @@ llvm::Constant *swift::irgen::emitCXXConstructorThunkIfNeeded(
     }
   }
 
-  if (ctor->isDefaultConstructor()) {
+  if (zeroInitialize) {
     assert(Args.size() > 0 && "expected at least 1 argument (result address) "
                               "for default constructor");
 
@@ -3780,14 +3866,9 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
 
     if (fn) {
       if (!forDefinition) {
-        // Override the linkage computed by Clang if the decl is from another
-        // module that imported @_weakLinked.
-        //
-        // FIXME: We should be able to set the linkage unconditionally here but
-        //        some fixes are needed for Cxx interop.
         if (auto *parentModule = f->getParentModule())
-          if (getSwiftModule()->isImportedAsWeakLinked(parentModule))
-            fn->setLinkage(link.getLinkage());
+          overrideLinkageForWeakLinkedClangDecl(fn, parentModule,
+                                                link.getLinkage());
       }
 
       // If we have a function, move it to the appropriate position.
@@ -3817,10 +3898,10 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
   fn = createFunction(*this, link, signature, insertBefore,
                       f->getOptimizationMode(), shouldEmitStackProtector(f));
 
-  // Mark as llvm.used if @used, set section if @section
-  if (f->markedAsUsed())
-    addUsedGlobal(fn);
+  // If the function is `@used`, we'll add it to `llvm.used` in
+  // `emitSILFunction` whenever we decide to emit the definition.
 
+  // Set section if @section.
   if (!f->section().empty())
     fn->setSection(f->section());
 
@@ -3863,11 +3944,15 @@ llvm::Function *IRGenModule::getAddrOfSILFunction(
 
 static llvm::GlobalVariable *createGOTEquivalent(IRGenModule &IGM,
                                                  llvm::Constant *global,
-                                                 LinkEntity entity)
+                                                 LinkEntity entity,
+                                                 StringRef name = "")
 {
   // Determine the name of this entity.
   llvm::SmallString<64> globalName;
-  entity.mangle(IGM.Context, globalName);
+  if (name.empty())
+    entity.mangle(IGM.Context, globalName);
+  else
+    globalName = name;
 
   if (IGM.Triple.getObjectFormat() == llvm::Triple::COFF) {
     if (cast<llvm::GlobalValue>(global)->hasDLLImportStorageClass()) {
@@ -3950,6 +4035,25 @@ llvm::Constant *IRGenModule::getOrCreateGOTEquivalent(llvm::Constant *global,
   auto gotEquivalent = createGOTEquivalent(*this, global, entity);
   gotEntry = gotEquivalent;
   return gotEquivalent;
+}
+
+llvm::Constant *
+IRGenModule::getAddrOfDefiningModuleTypeDescriptorSlot(NominalTypeDecl *decl) {
+  // This module's copy of the descriptor has a different name.
+  auto name = IRGenMangler(Context).mangleNominalTypeDescriptor(decl);
+  auto *descriptor = Module.getNamedGlobal(name);
+  if (!descriptor)
+    descriptor = new llvm::GlobalVariable(Module, TypeContextDescriptorTy,
+                                          /*isConstant*/ true,
+                                          llvm::GlobalValue::ExternalWeakLinkage,
+                                          /*initializer*/ nullptr, name);
+
+  if (auto *existing = Module.getNamedGlobal("got." + name))
+    return existing;
+
+  // The slot's entity is only used to decide how to sign the descriptor.
+  return createGOTEquivalent(*this, descriptor,
+                             LinkEntity::forNominalTypeDescriptor(decl), name);
 }
 
 static llvm::Constant *getElementBitCast(IRGenModule &IGM,
@@ -4282,7 +4386,10 @@ IRGenModule::getAddrOfLLVMVariableOrGOTEquivalent(LinkEntity entity) {
 
   if (auto *entityDC = entity.getDeclContextForEmission()) {
     auto *entitySF = entityDC->getModuleScopeContext();
-    bool clangImportedEntity = isa<ClangModuleUnit>(entitySF);
+    // Entities of back-deployed types from other modules are emitted on
+    // demand, like imported entities.
+    bool clangImportedEntity = isa<ClangModuleUnit>(entitySF) ||
+                               entity.isBackDeployedIntoClient();
 
     auto &mod = getSILModule();
 
@@ -4646,6 +4753,9 @@ void IRGenModule::addProtocolConformance(ConformanceDescription &&record) {
   emitProtocolConformance(record);
 
   if (conformanceIsVisibleViaMetadata(record.conformance)) {
+    if (auto *canonical = emitCanonicalTypeProtocolConformance(record))
+      BackDeploymentCanonicalConformances.push_back(canonical);
+
     // Add this conformance to the conformance list.
     ProtocolConformances.push_back(std::move(record));
   }
@@ -4727,6 +4837,8 @@ llvm::Constant *IRGenModule::emitProtocolConformances(bool asContiguousArray) {
         getAddrOfLLVMVariable(entity, ConstantInit(), DebugTypeInfo());
       descriptorArray.addRelativeAddress(descriptor);
     }
+    for (auto *descriptor : BackDeploymentCanonicalConformances)
+      descriptorArray.addRelativeAddress(descriptor);
 
     // Define the global variable for the conformance list.
     // FIXME: This needs to be a linker-local symbol in order for Darwin ld to
@@ -4770,6 +4882,18 @@ llvm::Constant *IRGenModule::emitProtocolConformances(bool asContiguousArray) {
       // or type (from the conformance) is not referenced.
       appendLLVMUsedConditionalEntry(var, record.conformance);
     }
+  }
+
+  for (auto *descriptor : BackDeploymentCanonicalConformances) {
+    auto var = new llvm::GlobalVariable(
+        Module, RelativeAddressTy, /*isConstant*/ true,
+        llvm::GlobalValue::PrivateLinkage, /*initializer*/ nullptr,
+        "record_" + descriptor->getName());
+    var->setInitializer(emitDirectRelativeReference(descriptor, var, {}));
+    var->setSection(sectionName);
+    var->setAlignment(llvm::MaybeAlign(4));
+    disableAddressSanitizer(*this, var);
+    addUsedGlobal(var);
   }
 
   return nullptr;
@@ -5175,8 +5299,7 @@ IRGenModule::getAddrOfGenericTypeMetadataAccessFunction(
                                            ArrayRef<llvm::Type *> genericArgs,
                                            ForDefinition_t forDefinition) {
   assert(nominal->isGenericContext());
-  assert(!genericArgs.empty() ||
-         nominal->getGenericSignature()->areAllParamsConcrete());
+  assert(!genericArgs.empty() || !nominal->isEffectivelyGenericContext());
   IRGen.noteUseOfTypeMetadata(nominal);
 
   auto type = nominal->getDeclaredType()->getCanonicalType();
@@ -5304,6 +5427,19 @@ IRGenModule::getAddrOfTypeMetadataDemanglingCacheVariable(CanType type,
   assert(!type->hasArchetype() && !type->hasTypeParameter());
   LinkEntity entity = LinkEntity::forTypeMetadataDemanglingCacheVariable(type);
   return getAddrOfLLVMVariable(entity, definition, DebugTypeInfo());
+}
+
+/// Get or create a type metadata mangled name ref.  These are an
+/// implementation detail of type metadata access functions.
+llvm::Constant *
+IRGenModule::getAddrOfTypeMetadataMangledNameRef(CanType type,
+                                                 ConstantInit definition) {
+  ASSERT(!type->hasArchetype() && !type->hasTypeParameter());
+  LinkEntity entity = LinkEntity::forTypeMetadataMangledNameRef(type);
+  auto *addr = getAddrOfLLVMVariable(entity, definition, DebugTypeInfo());
+  auto var = cast<llvm::GlobalVariable>(addr);
+  var->setConstant(true);
+  return addr;
 }
 
 llvm::Constant *
@@ -5468,6 +5604,10 @@ llvm::GlobalValue *IRGenModule::defineTypeMetadata(
         isObjCImpl)
       return var;
 
+    // Back-deployed types don't get an alias; see getAddrOfTypeMetadata().
+    if (nominal->isBackDeployedIntoClient() && !hasEmbeddedExistentials)
+      return var;
+
     // Native Swift class metadata has a destructor before the address point.
     if (isa<ClassDecl>(nominal)) {
       adjustmentIndex = MetadataAdjustmentIndex::Class;
@@ -5530,12 +5670,18 @@ IRGenModule::getAddrOfTypeMetadata(CanType concreteType,
 
   bool foreign = nominal && requiresForeignTypeMetadata(nominal);
 
-  // Foreign classes and prespecialized generic types do not use an alias into
-  // the full metadata and therefore require a GEP.
+  // Back-deployed types are emitted with shared linkage into each client, and
+  // Mach-O alias symbols can't be weak definitions, so they have no alias
+  // either.
+  bool backDeployed = nominal && nominal->isBackDeployedIntoClient();
+
+  // Foreign classes, back-deployed types and prespecialized generic types do
+  // not use an alias into the full metadata and therefore require a GEP.
   bool fullMetadata =
       !Context.LangOpts.hasFeature(Feature::Embedded) &&
-      (foreign || (concreteType->getAnyGeneric() &&
-                  concreteType->getAnyGeneric()->isGenericContext()));
+      (foreign || backDeployed ||
+       (concreteType->getAnyGeneric() &&
+        concreteType->getAnyGeneric()->isGenericContext()));
 
   llvm::Type *defaultVarTy;
   unsigned adjustmentIndex;

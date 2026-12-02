@@ -186,7 +186,6 @@ protected:
       /// Whether there is an explicit global actor specified for this
       /// conformance.
       HasExplicitGlobalActor : 1,
-      : NumPadBits,
 
       /// Options.
       Options : bitmax(NumProtocolConformanceOptions, 8),
@@ -845,6 +844,12 @@ public:
   CodeGenerationModel
   getEffectiveCodeGenerationModel() const;
 
+  /// Whether this conformance is declared in a generic context with at least
+  /// one generic parameter that is not fixed to a concrete type. A
+  /// conformance such as 'extension Array: P where Element == UInt8' is in a
+  /// generic context but is not effectively generic.
+  bool isEffectivelyGeneric() const;
+
   /// Whether this conformance represents the conformance of one protocol's
   /// conforming types to another protocol.
   ///
@@ -1340,6 +1345,7 @@ public:
     case BuiltinConformanceKind::Missing:
       return true;
     }
+    llvm_unreachable("covered switch");
   }
 
   SourceLoc getLoc() const {

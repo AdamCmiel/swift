@@ -643,6 +643,12 @@ ManglingError Remangler::mangleTypeMetadataDemanglingCache(Node *node,
   return MANGLING_ERROR(ManglingError::UnsupportedNodeKind, node);
 }
 
+ManglingError Remangler::mangleTypeMetadataMangledNameRef(Node *node,
+                                                          unsigned depth) {
+  // not supported
+  return MANGLING_ERROR(ManglingError::UnsupportedNodeKind, node);
+}
+
 ManglingError Remangler::mangleTypeMetadataLazyCache(Node *node,
                                                      unsigned depth) {
   Buffer << "ML";
@@ -1015,6 +1021,12 @@ Remangler::mangleReabstractionThunkHelperWithSelf(Node *node, unsigned depth) {
 
 ManglingError Remangler::mangleReabstractionThunk(Node *node, unsigned depth) {
   Buffer << "<reabstraction-thunk>";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleValueConversionThunk(Node *node,
+                                                    unsigned depth) {
+  Buffer << "<value-conversion-thunk>";
   return ManglingError::Success;
 }
 
@@ -3172,6 +3184,12 @@ ManglingError Remangler::mangleBackDeploymentThunk(Node *node, unsigned depth) {
 ManglingError Remangler::mangleBackDeploymentFallback(Node *node,
                                                       unsigned depth) {
   Buffer << "TwB";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleBackDeploymentCopy(Node *node,
+                                                   unsigned depth) {
+  Buffer << "Twa";
   return ManglingError::Success;
 }
 

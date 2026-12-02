@@ -1712,15 +1712,24 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
       contextMayExpandOperator(DC, req->getName().getBaseName());
 
   if (doUnqualifiedLookup) {
-    auto lookup = TypeChecker::lookupUnqualified(DC->getModuleScopeContext(),
-                                                 reqBaseName, SourceLoc(),
-                                                 defaultUnqualifiedLookupOptions);
+    // Filter out operators that can't witness the requirement for the
+    // conforming type during lookup, which avoids computing shadowing across
+    // every visible overload of the operator. Protocol members can't be
+    // witnesses, but they can shadow other candidates, so they are only
+    // dropped after lookup.
+    auto selfTy = DC->getSelfInterfaceType();
+    auto lookup = TypeChecker::lookupUnqualified(
+        DC->getModuleScopeContext(), reqBaseName, SourceLoc(),
+        defaultUnqualifiedLookupOptions, [selfTy](ValueDecl *decl) {
+          if (isa<ProtocolDecl>(decl->getDeclContext()))
+            return true;
+          auto *func = dyn_cast<FuncDecl>(decl);
+          return func && swift::isMemberOperator(func, selfTy);
+        });
     for (auto candidate : lookup) {
       auto decl = candidate.getValueDecl();
-      if (!isa<ProtocolDecl>(decl->getDeclContext()) &&
-          swift::isMemberOperator(cast<FuncDecl>(decl), DC->getSelfInterfaceType())) {
+      if (!isa<ProtocolDecl>(decl->getDeclContext()))
         witnesses.push_back(decl);
-      }
     }
   }
 
@@ -1802,6 +1811,12 @@ swift::lookupValueWitnesses(DeclContext *DC, ValueDecl *req, bool *ignoringNames
   }));
 
   return witnesses;
+}
+
+/// A back-deployed type omits synthesized members in the interface, so they
+/// will be re-derived by the client.
+static bool interfaceOmitsDerivedMembers(const NominalTypeDecl *nominal) {
+  return nominal && nominal->isBackDeployed();
 }
 
 bool WitnessChecker::findBestWitness(
@@ -1910,7 +1925,12 @@ bool WitnessChecker::findBestWitness(
     // interface can be treated as opaque.
     // FIXME: ...but we should do something better about types.
     if (conformance && !conformance->isInvalid()) {
-      if (DC->isInSwiftinterface()) {
+      // Except a member that the compiler derives for a type whose interface
+      // omits them: it is derived later.
+      auto *nominal = DC->getSelfNominalTypeDecl();
+      bool isDerived = interfaceOmitsDerivedMembers(nominal) &&
+          DerivedConformance::getDerivableRequirement(nominal, requirement);
+      if (DC->isInSwiftinterface() && !isDerived) {
         auto match = matchWitness(ReqEnvironmentCache, Proto, conformance, DC,
                                   requirement, requirement);
         if (match.isViable()) {
@@ -2884,11 +2904,9 @@ checkIndividualConformance(NormalProtocolConformance *conformance) {
     conformance->resolveValueWitnesses();
   }
 
-  // If we're enforcing strict memory safety and this conformance hasn't
-  // opted out, look for safe/unsafe witness mismatches.
-  if (conformance->getExplicitSafety() == ExplicitSafety::Unspecified &&
-      Context.LangOpts.hasFeature(Feature::StrictMemorySafety,
-                                  /*allowMigration=*/true)) {
+  // If this conformance hasn't opted out, look for safe/unsafe witness
+  // mismatches.
+  if (conformance->getExplicitSafety() == ExplicitSafety::Unspecified) {
     // Collect all of the unsafe uses for this conformance.
     SmallVector<UnsafeUse, 2> unsafeUses;
     for (auto requirement: Proto->getMembers()) {
@@ -4703,7 +4721,8 @@ ConformanceChecker::resolveWitnessViaLookup(ValueDecl *requirement) {
   bool canDerive = false;
 
   auto *SF = DC->getParentSourceFile();
-  if (!(SF == nullptr || SF->Kind == SourceFileKind::Interface)) {
+  if (!(SF == nullptr || (SF->Kind == SourceFileKind::Interface &&
+                          !interfaceOmitsDerivedMembers(nominal)))) {
     // Can a witness for this requirement be derived for this nominal type?
     if (auto derivable = DerivedConformance::getDerivableRequirement(
                            nominal,
@@ -5128,7 +5147,8 @@ ResolveWitnessResult ConformanceChecker::resolveWitnessViaDerivation(
                        ValueDecl *requirement) {
   assert(!isa<AssociatedTypeDecl>(requirement) && "Use resolveTypeWitnessVia*");
 
-  if (DC->isInSwiftinterface())
+  if (DC->isInSwiftinterface() &&
+      !interfaceOmitsDerivedMembers(DC->getSelfNominalTypeDecl()))
     return ResolveWitnessResult::Missing;
 
   // Find the declaration that derives the protocol conformance.

@@ -770,7 +770,8 @@ namespace {
                       bool isSending = false) {
       Type gTyIface = generator.build(*this);
       auto flags = ParameterTypeFlags().withOwnershipSpecifier(ownership);
-      auto p = AnyFunctionType::Param(gTyIface, Identifier(), flags);
+      auto p =
+          AnyFunctionType::Param::bodyAccess(gTyIface, Identifier(), flags);
       if (isSending) {
         p = p.withFlags(p.getParameterFlags().withSending(true));
       }
@@ -1495,7 +1496,8 @@ getAutoDiffApplyDerivativeFunction(ASTContext &Context, Identifier Id,
                 .build();
         SmallVector<FunctionType::Param, 2> params;
         for (auto &paramGen : fnParamGens)
-          params.push_back(FunctionType::Param(paramGen.build(builder)));
+          params.push_back(
+              FunctionType::Param::bodyAccess(paramGen.build(builder)));
         return FunctionType::get(params, /* yields */ {},
                                  fnResultGen.build(builder), extInfo);
       }};
@@ -1569,7 +1571,8 @@ static ValueDecl *getAutoDiffApplyTransposeFunction(ASTContext &Context,
               .build();
       SmallVector<FunctionType::Param, 2> params;
       for (auto &paramGen : linearFnParamGens)
-        params.push_back(FunctionType::Param(paramGen.build(builder)));
+        params.push_back(
+            FunctionType::Param::bodyAccess(paramGen.build(builder)));
       // FIXME: Verify ExtInfo state is correct, not working by accident.
       FunctionType::ExtInfo info;
       auto innerFunction = FunctionType::get(
@@ -1684,27 +1687,38 @@ static ValueDecl *getCreateTask(ASTContext &ctx, Identifier id) {
       _tuple(_nativeObject, _rawPointer));
 }
 
-static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id) {
+/// Create of "discarding" tasks, i.e. those that discard their successful result.
+static ValueDecl *getCreateDiscardingTask(ASTContext &ctx, Identifier id,
+                                          bool hasSyncOperation) {
   auto taskExecutorIsAvailable =
       ctx.getProtocol(swift::KnownProtocolKind::TaskExecutor) != nullptr;
 
+  auto parameters = [&](auto operationType) {
+    return _parameters(
+        _label("flags", _swiftInt),
+        _label("initialSerialExecutor",
+               _defaulted(_optional(_executor), _nil)),
+        _label("taskGroup", _defaulted(_optional(_rawPointer), _nil)),
+        _label("initialTaskExecutor", _defaulted(_optional(_executor), _nil)),
+        _label("initialTaskExecutorConsuming",
+               _defaulted(_consuming(_optional(_bincompatType(
+                              /*if*/ taskExecutorIsAvailable,
+                              _existential(_taskExecutor),
+                              /*else*/ _executor))),
+                          _nil)),
+        _label("taskName", _defaulted(_optional(_rawPointer), _nil)),
+        _label("operation", _sending(operationType)));
+  };
+
+  if (hasSyncOperation) {
+    return getBuiltinFunction(
+        ctx, id, _thin,
+        parameters(_function(_thick, _void, _parameters())),
+        _tuple(_nativeObject, _rawPointer));
+  }
   return getBuiltinFunction(
       ctx, id, _thin,
-      _parameters(
-          _label("flags", _swiftInt),
-          _label("initialSerialExecutor",
-                 _defaulted(_optional(_executor), _nil)),
-          _label("taskGroup", _defaulted(_optional(_rawPointer), _nil)),
-          _label("initialTaskExecutor", _defaulted(_optional(_executor), _nil)),
-          _label("initialTaskExecutorConsuming",
-                 _defaulted(_consuming(_optional(_bincompatType(
-                                /*if*/ taskExecutorIsAvailable,
-                                _existential(_taskExecutor),
-                                /*else*/ _executor))),
-                            _nil)),
-          _label("taskName", _defaulted(_optional(_rawPointer), _nil)),
-          _label("operation", _sending(_function(_async(_throws(_thick)), _void,
-                                                 _parameters())))),
+      parameters(_function(_async(_throws(_thick)), _void, _parameters())),
       _tuple(_nativeObject, _rawPointer));
 }
 
@@ -2059,6 +2073,17 @@ static ValueDecl *getFixLifetimeOperation(ASTContext &C, Identifier Id) {
   return builder.build(Id);
 }
 
+static ValueDecl *
+getInitializeForeignReferenceSubclassVTablesOperation(ASTContext &C,
+                                                      Identifier Id) {
+  // <T> T -> ()
+  BuiltinFunctionBuilder builder(C);
+  auto genericParam = makeGenericParam(0);
+  builder.addParameter(genericParam);
+  builder.setResult(makeConcrete(TupleType::getEmpty(C)));
+  return builder.build(Id);
+}
+
 static ValueDecl *getMarkDependenceOperation(ASTContext &C, Identifier Id) {
   // <T, V> (T, V) -> T
   BuiltinFunctionBuilder builder(C, 2);
@@ -2266,7 +2291,7 @@ static ValueDecl *getOnceOperation(ASTContext &Context,
   auto VoidTy = Context.TheEmptyTupleType;
   SmallVector<AnyFunctionType::Param, 1> CFuncParams;
   swift::CanType ContextTy = Context.TheRawPointerType;
-  auto ContextArg = FunctionType::Param(ContextTy);
+  auto ContextArg = FunctionType::Param::bodyAccess(ContextTy);
   CFuncParams.push_back(ContextArg);
   auto Rep = FunctionTypeRepresentation::CFunctionPointer;
   auto ClangType = Context.getClangFunctionType(CFuncParams, VoidTy, Rep);
@@ -2304,7 +2329,7 @@ static ValueDecl *getWithUnsafeContinuation(ASTContext &ctx,
 
   auto contTy = ctx.TheRawUnsafeContinuationType;
   SmallVector<AnyFunctionType::Param, 1> params;
-  params.emplace_back(contTy);
+  params.push_back(AnyFunctionType::Param::bodyAccess(contTy));
 
   auto voidTy = ctx.TheEmptyTupleType;
   auto extInfo = FunctionType::ExtInfoBuilder().withNoEscape().build();
@@ -2322,6 +2347,59 @@ static ValueDecl *getWithUnsafeContinuation(ASTContext &ctx,
   builder.setSendingResult();
 
   return builder.build(id);
+}
+
+// createSplitContinuation<T> : (T.Type) -> Builtin.RawUnsafeContinuation
+static ValueDecl *getCreateSplitContinuation(ASTContext &ctx,
+                                                Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _generics(_unrestricted,
+                                      _conformsTo(
+                                        _typeparam(0), _escapable)
+                                        // we allow ~Copyable results
+                                      ),
+                            _parameters(_metatype(_typeparam(0))),
+                            _rawUnsafeContinuation);
+}
+
+// awaitSplitThrowingContinuation<T> :
+//   (Builtin.RawUnsafeContinuation) async throws -> sending T
+static ValueDecl *getAwaitSplitThrowingContinuation(ASTContext &ctx,
+                                                       Identifier id) {
+  BuiltinFunctionBuilder builder(ctx);
+
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+
+  auto resultTy = makeGenericParam();
+  builder.addConformanceRequirement(resultTy, KnownProtocolKind::Escapable);
+  builder.setResult(resultTy);
+
+  builder.setAsync();
+  builder.setThrows();
+  builder.setSendingResult();
+
+  return builder.build(id);
+}
+
+// getSplitContinuationAddr<T> :
+//   (Builtin.RawUnsafeContinuation, T*) -> Builtin.RawUnsafeContinuation
+static ValueDecl *getGetSplitContinuationAddr(ASTContext &ctx,
+                                                 Identifier id) {
+  BuiltinFunctionBuilder builder(ctx);
+  builder.addParameter(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  auto resumeTy = makeGenericParam();
+  builder.addConformanceRequirement(resumeTy, KnownProtocolKind::Escapable);
+  builder.addParameter(resumeTy, ParamSpecifier::InOut);
+  builder.setResult(makeConcrete(ctx.TheRawUnsafeContinuationType));
+  return builder.build(id);
+}
+
+// destroySplitContinuation : (Builtin.RawUnsafeContinuation) -> ()
+static ValueDecl *getDestroySplitContinuation(ASTContext &ctx,
+                                                 Identifier id) {
+  return getBuiltinFunction(ctx, id, _thin,
+                            _parameters(_rawUnsafeContinuation),
+                            _void);
 }
 
 static ValueDecl *getHopToActor(ASTContext &ctx, Identifier id) {
@@ -2423,7 +2501,7 @@ static ValueDecl *getEmplace(ASTContext &ctx, Identifier id) {
       .build();
 
   auto fnParamTy =
-      FunctionType::get(FunctionType::Param(ctx.TheRawPointerType),
+      FunctionType::get(FunctionType::Param::bodyAccess(ctx.TheRawPointerType),
                         /* yields */ {}, ctx.TheEmptyTupleType, extInfo);
 
   builder.addParameter(makeConcrete(fnParamTy), ParamSpecifier::Borrowing);
@@ -2454,9 +2532,8 @@ static ValueDecl *getApplyActorIsolatedUnchecked(ASTContext &ctx, Identifier id)
       .withIsolation(FunctionTypeIsolation::forParameter())
       .build();
 
-  auto isolatedParam =
-      FunctionType::Param(A.build(builder), Identifier(),
-                          ParameterTypeFlags().withIsolated(true));
+  auto isolatedParam = FunctionType::Param::bodyAccess(
+      A.build(builder), Identifier(), ParameterTypeFlags().withIsolated(true));
   auto fnParamTy = FunctionType::get({isolatedParam}, /* yields */ {},
                                      T.build(builder), extInfo);
 
@@ -2526,7 +2603,7 @@ static ValueDecl *getTaskAddCancellationHandlerWithReason(ASTContext &ctx,
                                                            Identifier id) {
   // (UInt8) -> ()
   std::array<AnyFunctionType::Param, 1> params = {
-      AnyFunctionType::Param(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
   };
   auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
   auto *functionType = FunctionType::get(params, /* yields */ {},
@@ -2539,8 +2616,8 @@ static ValueDecl *getTaskAddCancellationHandlerWithReason(ASTContext &ctx,
 static ValueDecl *getTaskAddPriorityEscalationHandler(ASTContext &ctx,
                                                       Identifier id) {
   std::array<AnyFunctionType::Param, 2> params = {
-      AnyFunctionType::Param(ctx.getUInt8Type()),
-      AnyFunctionType::Param(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
+      AnyFunctionType::Param::bodyAccess(ctx.getUInt8Type()),
   };
   // (UInt8, UInt8) -> ()
   auto extInfo = ASTExtInfoBuilder().withNoEscape().build();
@@ -3529,6 +3606,9 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
   case BuiltinValueKind::FixLifetime:
     return getFixLifetimeOperation(Context, Id);
 
+  case BuiltinValueKind::InitializeForeignReferenceSubclassVTables:
+    return getInitializeForeignReferenceSubclassVTablesOperation(Context, Id);
+
   case BuiltinValueKind::MarkDependence:
     return getMarkDependenceOperation(Context, Id);
 
@@ -3648,7 +3728,10 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
     return getCreateTask(Context, Id);
 
   case BuiltinValueKind::CreateDiscardingTask:
-    return getCreateDiscardingTask(Context, Id);
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/false);
+
+  case BuiltinValueKind::CreateSynchronousDiscardingTask:
+    return getCreateDiscardingTask(Context, Id, /*hasSyncOperation=*/true);
 
   case BuiltinValueKind::CreateAsyncTask:
     return getCreateAsyncTask(Context, Id, /*inGroup=*/false,
@@ -3753,6 +3836,18 @@ ValueDecl *swift::getBuiltinValueDecl(ASTContext &Context, Identifier Id) {
 
   case BuiltinValueKind::WithUnsafeThrowingContinuation:
     return getWithUnsafeContinuation(Context, Id, /*throws=*/true);
+
+  case BuiltinValueKind::CreateSplitContinuation:
+    return getCreateSplitContinuation(Context, Id);
+
+  case BuiltinValueKind::AwaitSplitThrowingContinuation:
+    return getAwaitSplitThrowingContinuation(Context, Id);
+
+  case BuiltinValueKind::GetSplitContinuationAddr:
+    return getGetSplitContinuationAddr(Context, Id);
+
+  case BuiltinValueKind::DestroySplitContinuation:
+    return getDestroySplitContinuation(Context, Id);
 
   case BuiltinValueKind::HopToActor:
     return getHopToActor(Context, Id);
@@ -3917,6 +4012,7 @@ bool BuiltinType::isBitwiseCopyable() const {
         C.getProtocol(KnownProtocolKind::BitwiseCopyable));
   }
   }
+  llvm_unreachable("covered switch");
 }
 
 StringRef BuiltinType::getTypeName(SmallVectorImpl<char> &result,

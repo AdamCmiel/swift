@@ -617,20 +617,25 @@ swift::classifyDynamicCast(SILFunction *function,
             sourceMetatype.isAnyExistentialType())
       return DynamicCastFeasibility::WillSucceed;
 
-    // If the source and target are the same existential type, but the source is
-    // P.Protocol and the dest is P.Type, then we need to consider whether the
-    // protocol is self-conforming.
-    // The only cases where a protocol self-conforms are objc protocols, but
-    // we're going to expect P.Type to hold a class object. And this case
-    // doesn't matter since for a self-conforming protocol type there can't be
-    // any type-level methods.
-    // Thus we consider this kind of cast to always fail. The only exception
-    // from this rule is when the target is Any.Type, because *.Protocol
-    // can always be casted to Any.Type.
+    // Casting P.Protocol to Q.Type asks whether the existential type `any P`
+    // itself conforms to Q.  In general it does not, so we consider this kind
+    // of cast to fail, with two exceptions:
+    //  - *.Protocol can always be cast to Any.Type.
+    //  - The runtime recognizes self-conformances that are backed by a
+    //    self-conformance witness table (currently only `any Error`), so
+    //    `(any Error).self is any Error.Type` succeeds at runtime.  Leave
+    //    such casts to the runtime.
+    // Note that @objc protocols are not treated as self-conforming by the
+    // runtime cast machinery, so they are correctly folded to failure here.
     if (source->isAnyExistentialType() && isa<MetatypeType>(sourceMetatype) &&
         isa<ExistentialMetatypeType>(targetMetatype)) {
-      return target->isAny() ? DynamicCastFeasibility::WillSucceed
-                             : DynamicCastFeasibility::WillFail;
+      if (target->isAny())
+        return DynamicCastFeasibility::WillSucceed;
+      if (auto existential = dyn_cast<ExistentialType>(source))
+        if (auto proto = dyn_cast<ProtocolType>(existential.getConstraintType()))
+          if (proto->getDecl()->requiresSelfConformanceWitnessTable())
+            return DynamicCastFeasibility::MaySucceed;
+      return DynamicCastFeasibility::WillFail;
     }
 
     if (targetMetatype.isAnyExistentialType() && target->isExistentialType()) {
@@ -697,6 +702,9 @@ swift::classifyDynamicCast(SILFunction *function,
   // Function casts.
   if (auto sourceFunction = dyn_cast<FunctionType>(source)) {
     if (auto targetFunction = dyn_cast<FunctionType>(target)) {
+      // Note that this logic must be aligned with with tryCastToFunction() in
+      // stdlib/public/runtime/DynamicCast.cpp
+
       // A function cast can succeed if the function types can be identical,
       // or if the target type is throwier than the original.
 
@@ -715,10 +723,10 @@ swift::classifyDynamicCast(SILFunction *function,
             != sourceFunction->getRepresentation())
         return DynamicCastFeasibility::WillFail;
 
-      if (AnyFunctionType::equalParams(sourceFunction.getParams(),
-                                       targetFunction.getParams()) &&
+      if (!AnyFunctionType::equalParams(sourceFunction.getParams(),
+                                        targetFunction.getParams()) &&
           sourceFunction.getResult() == targetFunction.getResult())
-        return DynamicCastFeasibility::WillSucceed;
+        return DynamicCastFeasibility::WillFail;
 
       // Be conservative about function type relationships we may add in
       // the future.
@@ -798,6 +806,17 @@ swift::classifyDynamicCast(SILFunction *function,
       // declared type. Therefore a cast between (compile-time) unrelated
       // classes may succeed at runtime.
       if (sourceClass->hasClangNode())
+        return DynamicCastFeasibility::MaySucceed;
+
+      // The runtime bridges any Error-conforming value to NSError, so a cast to
+      // NSError succeeds if the source (or a subclass of it) conforms to Error.
+      //
+      // TODO: Cast to NSError succeeds always.
+      auto &ctx = M->getASTContext();
+      if (targetClass == ctx.getNSErrorDecl() &&
+          classifyDynamicCastToProtocol(
+              function, source, ctx.getErrorExistentialType(),
+              isWholeModuleOpts) != DynamicCastFeasibility::WillFail)
         return DynamicCastFeasibility::MaySucceed;
 
       // As a backup, consider whether either type is a CF class type
@@ -1440,14 +1459,41 @@ bool swift::canOptimizeToScalarCheckedCastInstructions(
 
 /// Can the given cast be performed by the scalar checked-cast
 /// instructions?
+/// Returns true if \p type is a parameterized existential or a (possibly
+/// nested) metatype or optional of a parameterized existential.
+///
+/// Parameterized existentials which only appear in generic arguments of the
+/// type, e.g. `C<any P<Int>>` or `any C<any P<Int>> & Q`, are not relevant for
+/// the cast and are ignored.
+static bool isParameterizedExistentialOrMetatype(CanType type) {
+  for (;;) {
+    if (auto objectType = type.getOptionalObjectType()) {
+      type = objectType;
+    } else if (auto metatype = dyn_cast<AnyMetatypeType>(type)) {
+      type = metatype.getInstanceType();
+    } else {
+      break;
+    }
+  }
+  if (!type->isExistentialType())
+    return false;
+  auto layout = type->getExistentialLayout();
+  return !layout.getParameterizedProtocols().empty();
+}
+
 bool swift::canIRGenUseScalarCheckedCastInstructions(SILModule &M,
                                                      CanType sourceFormalType,
                                                      CanType targetFormalType) {
   // If the cast involves any kind of generalized existential we
   // need to use the indirect-cast path to handle checking the extra
   // constraints there as the scalar path does not (yet) know how to do it.
-  if (sourceFormalType->hasParameterizedExistential() ||
-      targetFormalType->hasParameterizedExistential()) {
+  //
+  // Note that it's important to not look into generic arguments of the source
+  // or target type. Otherwise the result could change when specializing a
+  // generic cast, e.g. a class-to-class cast which forwards guaranteed
+  // ownership would become non-ownership-preserving.
+  if (isParameterizedExistentialOrMetatype(sourceFormalType) ||
+      isParameterizedExistentialOrMetatype(targetFormalType)) {
     return false;
   }
 

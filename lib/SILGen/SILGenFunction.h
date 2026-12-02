@@ -198,6 +198,7 @@ static inline bool isBorrowAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return false;
   }
+  llvm_unreachable("covered switch");
 }
 
 static inline bool isReadAccess(SGFAccessKind kind) {
@@ -218,6 +219,7 @@ static inline bool isConsumeAccess(SGFAccessKind kind) {
   case SGFAccessKind::OwnedObjectConsume:
     return true;
   }
+  llvm_unreachable("covered switch");
 }
 
 /// Given a read access kind, does it require an owned result?
@@ -589,9 +591,16 @@ public:
     ~AddressableBuffer();
   };
   llvm::DenseMap<ValueDecl *, AddressableBuffer> AddressableBuffers;
-    
+
+  /// The function argument of a parameter that the caller passes by address
+  /// but that opaque values represent as a guaranteed object. The address of
+  /// such a parameter is value_to_address of this argument. The value that the
+  /// parameter is bound to can be a copy of it, which has a different address.
+  llvm::DenseMap<ParamDecl *, SILFunctionArgument *>
+      GuaranteedIndirectArguments;
+
   AddressableBuffer *getAddressableBufferInfo(ValueDecl *vd);
-  
+
   /// Establish the scope for the addressable buffer that might be allocated
   /// for a local variable binding.
   ///
@@ -602,9 +611,21 @@ public:
   /// cleanup is tracked to determine whether the variable is initialized on
   /// every exit path out of the scope. Otherwise, the variable is assumed to
   /// be active on every exit.
-  void enterLocalVariableAddressableBufferScope(VarDecl *decl,
-                    CleanupHandle destroyVarCleanup = CleanupHandle::invalid());
-  
+  ///
+  /// If \c endsWithFormalAccess is true, the binding's own scope ends with a
+  /// formal access, as for a borrow binding. Formal accesses end before the
+  /// enclosing scope's cleanups are emitted, so the buffer has to end with a
+  /// formal access too, pushed after the binding's, to end before the binding
+  /// does. \c destroyVarCleanup must not be provided in that case.
+  void enterLocalVariableAddressableBufferScope(
+      VarDecl *decl, CleanupHandle destroyVarCleanup = CleanupHandle::invalid(),
+      bool endsWithFormalAccess = false);
+
+  /// Tear down the addressable buffer of \c decl if it has been formed, and
+  /// otherwise remember where to, in case it is formed later.
+  void emitLocalVariableAddressableBufferCleanup(
+      CleanupLocation loc, ValueDecl *decl, CleanupHandle destroyVarCleanup);
+
   /// Get a stable address which is suitable for forming dependent pointers
   /// if possible.
   SILValue getVariableAddressableBuffer(VarDecl *decl,
@@ -704,6 +725,12 @@ public:
                                                            CanType refType,
                                                            SILValue addr,
                                                            SGFContext C);
+
+  /// Whether the initializer that the current `self.init` or `super.init`
+  /// delegates to borrows `self` rather than consuming it. This is the case for
+  /// the C++ constructor of a C++ foreign reference type.
+  bool isInitDelegationBorrowingSelf() const;
+
   /// The metatype argument to an allocating constructor, if we're emitting one.
   SILValue AllocatorMetatype;
 
@@ -984,6 +1011,10 @@ public:
   /// Return to the previous debug scope.
   void leaveDebugScope();
 
+  /// Enter the debug scope at the closing brace of the block that \p Loc
+  /// ends. Code emitted when falling off the end of a block runs there.
+  void enterBlockEndDebugScope(CleanupLocation Loc);
+
   InitializationPtr
   prepareIndirectResultInit(SILLocation loc,
                             AbstractionPattern origResultType,
@@ -1027,6 +1058,22 @@ public:
   /// Generates code for a class (isolated-)deallocating destructor. This
   /// calls the destroying destructor and then deallocates 'self'.
   void emitDeallocatingClassDestructor(DestructorDecl *dd, bool isIsolated);
+
+  /// The `@_tailAllocated` element types of \p classType's class, substituted
+  /// for it, as formal types and lowered with the owner's generic abstraction
+  /// (which the SIL verifier requires of `alloc_ref` and `dealloc_ref`).
+  /// Returns false if the class has none or this isn't Embedded Swift.
+  bool getTailAllocatedElementTypes(CanType classType,
+                                    SmallVectorImpl<CanType> &formalTypes,
+                                    SmallVectorImpl<SILType> &loweredTypes);
+
+  /// The tail elements of a `@_tailAllocated` class instance, for its
+  /// `dealloc_ref`: the attribute's element types and the counts read from its
+  /// counts property. Empty if the class has none or this isn't Embedded
+  /// Swift.
+  void emitTailAllocatedElements(SILLocation loc, SILValue selfValue,
+                                 SmallVectorImpl<SILType> &tailTypes,
+                                 SmallVectorImpl<SILValue> &tailCounts);
 
   /// Generates code for the deinit of the move only type and destroys all of
   /// the fields.
@@ -1824,12 +1871,15 @@ public:
                             CanType existentialType,
                             SGFContext C = SGFContext());
 
-  RValue emitCollectionConversion(SILLocation loc,
-                                  FuncDecl *fn,
-                                  CanType fromCollection,
-                                  CanType toCollection,
-                                  ManagedValue mv,
-                                  SGFContext C);
+  enum class CollectionCastKind {
+    Upcast,
+    ForceDowncast,
+    ConditionalDowncast,
+  };
+
+  RValue emitCollectionConversion(SILLocation loc, CanType fromCollection,
+                                  CanType toCollection, ManagedValue mv,
+                                  CollectionCastKind castKind, SGFContext C);
 
   //===--------------------------------------------------------------------===//
   // Recursive entry points
@@ -2447,9 +2497,10 @@ public:
                             bool canUnwind, SubstitutionMap subs,
                             ArrayRef<SILValue> args,
                             SmallVectorImpl<SILValue> &yields);
-  void emitEndApplyWithRethrow(SILLocation loc,
-                               MultipleValueInstructionResult *token,
-                               SILValue allocation);
+  SILValue emitEndApplyWithRethrow(SILLocation loc,
+                                   MultipleValueInstructionResult *token,
+                                   SILValue allocation,
+                                   SILType resultType);
 
   ManagedValue emitExtractFunctionIsolation(SILLocation loc,
                                         ArgumentSource &&fnValue);

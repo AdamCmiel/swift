@@ -1664,6 +1664,9 @@ Remangler::mangleFunctionSignatureSpecializationParam(Node *node,
     case FunctionSigSpecializationParamKind::ClosurePropPreviousArg:
       Buffer << 'C' << node->getChild(idx++)->getIndex();
       break;
+    case FunctionSigSpecializationParamKind::DifferentiableFunctionProp:
+      Buffer << 'a';
+      break;
     case FunctionSigSpecializationParamKind::BoxToValue:
       Buffer << 'i';
       break;
@@ -1921,6 +1924,7 @@ ManglingError Remangler::mangleGlobal(Node *node, unsigned depth) {
       case Node::Kind::AccessibleFunctionRecord:
       case Node::Kind::BackDeploymentThunk:
       case Node::Kind::BackDeploymentFallback:
+      case Node::Kind::BackDeploymentCopy:
       case Node::Kind::HasSymbolQuery:
       case Node::Kind::CoroFunctionPointer:
       case Node::Kind::DefaultOverride:
@@ -3118,6 +3122,13 @@ ManglingError Remangler::mangleReabstractionThunkHelper(Node *node,
   return ManglingError::Success;
 }
 
+ManglingError Remangler::mangleValueConversionThunk(Node *node,
+                                                    unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodesReversed(node, depth + 1));
+  Buffer << "TTv";
+  return ManglingError::Success;
+}
+
 ManglingError
 Remangler::mangleReabstractionThunkHelperWithSelf(Node *node, unsigned depth) {
   RETURN_IF_ERROR(mangleChildNodesReversed(node, depth + 1));
@@ -3492,7 +3503,14 @@ ManglingError Remangler::mangleTypeMetadataCompletionFunction(Node *node,
 ManglingError Remangler::mangleTypeMetadataDemanglingCache(Node *node,
                                                            unsigned depth) {
   RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
-  Buffer << "MD";
+  Buffer << "Md";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleTypeMetadataMangledNameRef(Node *node,
+                                                          unsigned depth) {
+  RETURN_IF_ERROR(mangleChildNodes(node, depth + 1));
+  Buffer << "MR";
   return ManglingError::Success;
 }
 
@@ -4173,6 +4191,12 @@ ManglingError Remangler::mangleBackDeploymentThunk(Node *node,
 ManglingError Remangler::mangleBackDeploymentFallback(Node *node,
                                                       unsigned depth) {
   Buffer << "TwB";
+  return ManglingError::Success;
+}
+
+ManglingError Remangler::mangleBackDeploymentCopy(Node *node,
+                                                   unsigned depth) {
+  Buffer << "Twa";
   return ManglingError::Success;
 }
 

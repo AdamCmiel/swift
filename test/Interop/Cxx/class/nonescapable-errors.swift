@@ -1,14 +1,9 @@
 // RUN: rm -rf %t
 // RUN: split-file %s %t
 
-// RUN: %target-swift-frontend -typecheck -verify %t%{fs-sep}test.swift \
-// RUN:   -I %t%{fs-sep}Inputs \
-// RUN:   -cxx-interoperability-mode=default \
-// RUN:   -verify-ignore-unrelated \
-// RUN:   -Xcc -Wno-nullability-completeness \
-// RUN:   -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}nonescapable.h \
-// RUN:   -verify-additional-prefix LIFETIMES- \
-// RUN:   -enable-experimental-feature LifetimeDependence
+// Typo correction depends on the declarations of the platform's C++ standard
+// library, and replaces the notes explaining why a declaration was not
+// imported, so turn it off.
 
 // RUN: %target-swift-frontend -typecheck -verify %t%{fs-sep}test.swift \
 // RUN:   -I %t%{fs-sep}Inputs \
@@ -16,7 +11,18 @@
 // RUN:   -verify-ignore-unrelated \
 // RUN:   -Xcc -Wno-nullability-completeness \
 // RUN:   -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}nonescapable.h \
-// RUN:   -verify-additional-prefix NO-LIFETIMES-
+// RUN:   -verify-additional-prefix LIFETIMES- \
+// RUN:   -enable-experimental-feature LifetimeDependence \
+// RUN:   -typo-correction-limit 0
+
+// RUN: %target-swift-frontend -typecheck -verify %t%{fs-sep}test.swift \
+// RUN:   -I %t%{fs-sep}Inputs \
+// RUN:   -cxx-interoperability-mode=default \
+// RUN:   -verify-ignore-unrelated \
+// RUN:   -Xcc -Wno-nullability-completeness \
+// RUN:   -verify-additional-file %t%{fs-sep}Inputs%{fs-sep}nonescapable.h \
+// RUN:   -verify-additional-prefix NO-LIFETIMES- \
+// RUN:   -typo-correction-limit 0
 
 // REQUIRES: swift_feature_LifetimeDependence
 
@@ -77,6 +83,74 @@ TemplatedIntOwner f3(int* x [[clang::lifetimebound]]) {
 TemplatedFloatOwner f4(int* x [[clang::lifetimebound]]) { 
     return TemplatedOwner<float>{0};
 }
+
+// SWIFT_RETURNS_INDEPENDENT_VALUE has no effect when the result is Escapable or
+// a pointer or reference to a foreign reference type.
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'ri1'; it returns 'Escapable' type 'Owner', which cannot depend on the lifetime of anything}}
+Owner ri1() SWIFT_RETURNS_INDEPENDENT_VALUE;
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'ri2'; it returns 'Escapable' type 'int'}}
+int ri2() SWIFT_RETURNS_INDEPENDENT_VALUE;
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'ri3'; it returns a pointer to foreign reference type 'SharedFRT'}}
+SharedFRT *ri3() SWIFT_RETURNS_INDEPENDENT_VALUE SWIFT_RETURNS_UNRETAINED;
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'ri4'; it returns 'Escapable' type 'TemplatedIntOwner'}}
+TemplatedIntOwner ri4() SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+// It has an effect on a pointer, which may point into storage the result
+// depends on. It has none on 'void'.
+int *ri5() SWIFT_RETURNS_INDEPENDENT_VALUE;
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'ri6'; it returns 'void', which cannot depend on the lifetime of anything}}
+void ri6() SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+struct IndexIterator {
+    using iterator_category = void;
+    int index;
+};
+
+struct SWIFT_SELF_CONTAINED IndependentResults {
+    int *storage;
+
+    // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'size'; it returns 'Escapable' type 'int'}}
+    int size() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'frt'; it returns a reference to foreign reference type 'SharedFRT'}}
+    SharedFRT &frt() const SWIFT_RETURNS_INDEPENDENT_VALUE
+        SWIFT_RETURNS_UNRETAINED;
+    // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'IndependentResults'; it constructs 'Escapable' type 'IndependentResults'}}
+    IndependentResults(const Owner &o) SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+    // The annotation keeps these from being imported as unsafe projections,
+    // even 'end', which returns 'void'.
+    int *data() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    const Owner &front() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    IndexIterator iter() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    int begin() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    void end() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+};
+
+// A result type that depends on a template parameter is not diagnosed, since the
+// annotation matters for other template arguments. One that does not is
+// diagnosed once, however many instantiations are imported.
+template <typename T>
+struct IndependentTemplate {
+    T get() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    IndependentTemplate(const Owner &o) SWIFT_RETURNS_INDEPENDENT_VALUE;
+    // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'count'; it returns 'Escapable' type 'int'}}
+    int count() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+    T value;
+};
+using IndependentTemplateInt = IndependentTemplate<int>;
+using IndependentTemplateFloat = IndependentTemplate<float>;
+
+template <typename T> T independentMake(T seed) SWIFT_RETURNS_INDEPENDENT_VALUE;
+// expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'independentCount'; it returns 'Escapable' type 'int'}}
+template <typename T> int independentCount(T t) SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+// The importer synthesizes a member to call a virtual method through a derived
+// class. It is not diagnosed separately.
+struct SWIFT_IMMORTAL_REFERENCE IndependentBase {
+    // expected-warning@+1 {{SWIFT_RETURNS_INDEPENDENT_VALUE has no effect on 'value'; it returns 'Escapable' type 'int'}}
+    virtual int value() const SWIFT_RETURNS_INDEPENDENT_VALUE;
+};
+struct IndependentDerived : IndependentBase {};
 
 // expected-warning@+2 {{the returned type 'View' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 // expected-NO-LIFETIMES-error@+1 {{a function cannot return a non-'Escapable' result}}
@@ -214,6 +288,76 @@ const View* usedToCrash(const View* p) {
 }
 
 View* usedToCrashAsInit(const int* p) SWIFT_NAME(View.init(p:));
+
+// A reference to a non-escapable type would be imported as an
+// 'Unsafe(Mutable)Pointer', which cannot have a non-escapable pointee.
+// expected-note@+3 {{function 'returnsReference' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+const View &returnsReference(const View &v [[clang::lifetimebound]]);
+
+// expected-note@+3 {{function 'returnsMutableReference' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+View &returnsMutableReference(View &v [[clang::lifetimebound]]);
+
+// Reference parameters are imported as their pointee type.
+void takesReference(const View &v);
+void takesMutableReference(View &v);
+void takesRvalueReference(View &&v);
+
+typedef const View &ViewRef;
+void takesTypedefReference(ViewRef v);
+
+// expected-note@+3 {{function 'returnsRvalueReference' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+View &&returnsRvalueReference(View &&v [[clang::lifetimebound]]);
+
+// expected-note@+3 {{function 'returnsTypedefReference' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+ViewRef returnsTypedefReference(ViewRef v [[clang::lifetimebound]]);
+
+// expected-note@+3 {{function 'returnsReferenceToPointer' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{pointer to non-'Escapable' type 'View' cannot be imported}}
+View *&returnsReferenceToPointer();
+
+// expected-note@+3 {{function 'returnsVectorReference' unavailable (cannot import)}}
+// expected-note@+2 {{return type unavailable (cannot import)}}
+// expected-note@+1 {{reference to non-'Escapable' type 'ViewVector' cannot be imported}}
+const ViewVector &returnsVectorReference();
+
+// A mutable reference parameter of a function pointer is imported as a
+// reference, so the function pointer falls back to 'OpaquePointer'. The note is
+// emitted when the function is used, although the function is imported.
+// expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+void takesFunctionPointer(void (*fp)(View &));
+
+struct SWIFT_NONESCAPABLE ViewHolder {
+    View v;
+    // expected-note@+3 {{function 'get' unavailable (cannot import)}}
+    // expected-note@+2 {{return type unavailable (cannot import)}}
+    // expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+    const View &get() const [[clang::lifetimebound]] { return v; }
+    const View &operator*() const [[clang::lifetimebound]] { return v; }
+    // expected-note@+1 {{reference to non-'Escapable' type 'View' cannot be imported}}
+    static const View &staticReference;
+};
+
+// 'operator*' backs 'pointee', whose address accessor never dereferences the
+// pointer, so a dependence on 'self' is not needed.
+struct SWIFT_NONESCAPABLE UnannotatedViewHolder {
+    View v;
+    const View &operator*() const { return v; }
+};
+
+// The result of a prefix increment is dropped, so 'successor()' still works.
+struct SWIFT_NONESCAPABLE ViewIterator {
+    const int *p;
+    ViewIterator &operator++() { ++p; return *this; }
+};
 
 // expected-note@+1 {{'Escapable' record 'Invalid' cannot have non-'Escapable' field 'v'}}
 struct SWIFT_ESCAPABLE Invalid {
@@ -361,54 +505,54 @@ ViewThenUnsafe m10();
 UnsafeThenView m11();
 // expected-NO-LIFETIMES-error@-1 {{a function cannot return a non-'Escapable' result}}
 
-// expected-error@+1 {{multiple SWIFT_NONESCAPABLE annotations found on 'DoubleNonEscapableAnnotation'}}
+// expected-error@+1 {{multiple SWIFT_VIEW annotations found on 'DoubleNonEscapableAnnotation'}}
 struct SWIFT_NONESCAPABLE SWIFT_NONESCAPABLE DoubleNonEscapableAnnotation {};
-// expected-note@-1 {{SWIFT_NONESCAPABLE annotation found here}}
-// expected-note@-2 {{SWIFT_NONESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_VIEW annotation found here}}
+// expected-note@-2 {{SWIFT_VIEW annotation found here}}
 
-// expected-error@+1 {{multiple SWIFT_ESCAPABLE annotations found on 'DoubleEscapableAnnotation'}}
+// expected-error@+1 {{multiple SWIFT_SELF_CONTAINED annotations found on 'DoubleEscapableAnnotation'}}
 struct SWIFT_ESCAPABLE SWIFT_ESCAPABLE DoubleEscapableAnnotation {};
-// expected-note@-1 {{SWIFT_ESCAPABLE annotation found here}}
-// expected-note@-2 {{SWIFT_ESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED annotation found here}}
+// expected-note@-2 {{SWIFT_SELF_CONTAINED annotation found here}}
 
-// expected-error@+3 {{multiple SWIFT_ESCAPABLE_IF annotations found on 'DoubleEscapableIfAnnotation<Owner, NonEscapable>'}}
-// expected-error@+2 {{multiple SWIFT_ESCAPABLE_IF annotations found on 'DoubleEscapableIfAnnotation<Owner, DoubleEscapableAnnotation>'}}
+// expected-error@+3 {{multiple SWIFT_SELF_CONTAINED_IF annotations found on 'DoubleEscapableIfAnnotation<Owner, NonEscapable>'}}
+// expected-error@+2 {{multiple SWIFT_SELF_CONTAINED_IF annotations found on 'DoubleEscapableIfAnnotation<Owner, DoubleEscapableAnnotation>'}}
 template<typename F, typename S>
 struct SWIFT_ESCAPABLE_IF(F) SWIFT_ESCAPABLE_IF(S) DoubleEscapableIfAnnotation {};
-// expected-note@-1 {{SWIFT_ESCAPABLE_IF annotation found here}}
-// expected-note@-2 {{SWIFT_ESCAPABLE_IF annotation found here}}
-// expected-note@-3 {{SWIFT_ESCAPABLE_IF annotation found here}}
-// expected-note@-4 {{SWIFT_ESCAPABLE_IF annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
+// expected-note@-2 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
+// expected-note@-3 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
+// expected-note@-4 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
 
 // expected-error@+1 {{multiple conflicting annotations found on 'EscapableNonEscapable'}}
 struct SWIFT_ESCAPABLE SWIFT_NONESCAPABLE EscapableNonEscapable {};
-// expected-note@-1 {{SWIFT_ESCAPABLE annotation found here}}
-// expected-note@-2 {{SWIFT_NONESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED annotation found here}}
+// expected-note@-2 {{SWIFT_VIEW annotation found here}}
 
 // expected-error@+1 {{multiple conflicting annotations found on 'DoubleEscapableNonEscapable'}}
 struct SWIFT_ESCAPABLE SWIFT_NONESCAPABLE SWIFT_NONESCAPABLE SWIFT_ESCAPABLE DoubleEscapableNonEscapable {};
-// expected-note@-1 {{SWIFT_ESCAPABLE annotation found here}}
-// expected-note@-2 {{SWIFT_NONESCAPABLE annotation found here}}
-// expected-note@-3 {{SWIFT_NONESCAPABLE annotation found here}}
-// expected-note@-4 {{SWIFT_ESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED annotation found here}}
+// expected-note@-2 {{SWIFT_VIEW annotation found here}}
+// expected-note@-3 {{SWIFT_VIEW annotation found here}}
+// expected-note@-4 {{SWIFT_SELF_CONTAINED annotation found here}}
 
 // expected-error@+2 {{multiple conflicting annotations found on 'EscapableIfEscapable<NonEscapable>'}}
 template<typename T>
 struct SWIFT_ESCAPABLE_IF(T) SWIFT_ESCAPABLE EscapableIfEscapable {};
-// expected-note@-1 {{SWIFT_ESCAPABLE_IF annotation found here}}
-// expected-note@-2 {{SWIFT_ESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
+// expected-note@-2 {{SWIFT_SELF_CONTAINED annotation found here}}
 
 // expected-error@+2 {{multiple conflicting annotations found on 'NonEscapableIfEscapable<Owner>'}}
 template<typename T>
 struct SWIFT_ESCAPABLE_IF(T) SWIFT_NONESCAPABLE NonEscapableIfEscapable {};
-// expected-note@-1 {{SWIFT_ESCAPABLE_IF annotation found here}}
-// expected-note@-2 {{SWIFT_NONESCAPABLE annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
+// expected-note@-2 {{SWIFT_VIEW annotation found here}}
 
-// expected-error@+2 {{SWIFT_ESCAPABLE_IF is invalid because it is only supported in class templates}}
+// expected-error@+2 {{SWIFT_SELF_CONTAINED_IF is invalid because it is only supported in class templates}}
 // expected-error@+1 {{multiple conflicting annotations found on 'NonTemplateEscapableIf'}}
 struct SWIFT_ESCAPABLE SWIFT_ESCAPABLE_IF(T) NonTemplateEscapableIf {};
-// expected-note@-1 {{SWIFT_ESCAPABLE annotation found here}}
-// expected-note@-2 {{SWIFT_ESCAPABLE_IF annotation found here}}
+// expected-note@-1 {{SWIFT_SELF_CONTAINED annotation found here}}
+// expected-note@-2 {{SWIFT_SELF_CONTAINED_IF annotation found here}}
 
 // expected-warning@+3 {{the returned type 'DoubleNonEscapableAnnotation' is annotated as non-'Escapable'; its lifetime dependencies must be annotated}}
 // expected-LIFETIMES-error@+2 {{a function with a non-'Escapable' result needs a parameter to depend on}}
@@ -528,6 +672,32 @@ public func test3(_ x: inout View) {
     usedToCrash(&x) // expected-error {{cannot find 'usedToCrash' in scope}}
 }
 
+public func references(_ x: inout View, _ h: borrowing ViewHolder,
+                       _ u: borrowing UnannotatedViewHolder,
+                       _ it: borrowing ViewIterator) {
+    _ = returnsReference(x) // expected-error {{cannot find 'returnsReference' in scope}}
+    _ = returnsMutableReference(&x) // expected-error {{cannot find 'returnsMutableReference' in scope}}
+    _ = returnsRvalueReference(x) // expected-error {{cannot find 'returnsRvalueReference' in scope}}
+    _ = returnsTypedefReference(x) // expected-error {{cannot find 'returnsTypedefReference' in scope}}
+    _ = returnsReferenceToPointer() // expected-error {{cannot find 'returnsReferenceToPointer' in scope}}
+    _ = returnsVectorReference() // expected-error {{cannot find 'returnsVectorReference' in scope}}
+    takesReference(x)
+    takesMutableReference(&x)
+    takesTypedefReference(x)
+    takesFunctionPointer(nil)
+    _ = h.get() // expected-error {{value of type 'ViewHolder' has no member 'get'}}
+    _ = h.pointee
+    _ = ViewHolder.staticReference // expected-error {{type 'ViewHolder' has no member 'staticReference'}}
+    _ = u.pointee
+#if hasFeature(LifetimeDependence)
+    _ = it.successor()
+#endif
+}
+
+public func consumingReference(_ x: consuming View) {
+    takesRvalueReference(consuming: x)
+}
+
 public func optional() {
     _ = NonEscapableOptional()
 }
@@ -544,4 +714,36 @@ public func inferedEscapability() {
     m9()
     m10()
     m11()
+}
+
+public func independentResults(_ r: IndependentResults,
+                               _ t: IndependentTemplateInt,
+                               _ u: IndependentTemplateFloat) {
+    _ = ri1()
+    _ = ri2()
+    _ = ri3()
+    _ = ri4()
+    _ = ri5()
+    ri6()
+    _ = r.size()
+    _ = r.frt()
+    _ = IndependentResults(Owner())
+    _ = r.data()
+    _ = r.front()
+    _ = r.iter()
+    _ = r.begin()
+    r.end()
+    _ = t.get()
+    _ = t.count()
+    _ = u.count()
+    _ = IndependentTemplateInt(Owner())
+    _ = independentMake(CInt(1))
+    _ = independentMake(Owner())
+    _ = independentCount(CInt(1))
+    _ = independentCount(Owner())
+}
+
+@available(macOS 13.3, iOS 16.4, tvOS 16.4, watchOS 9.4, *)
+public func independentVirtual(_ d: IndependentDerived) {
+    _ = d.value()
 }

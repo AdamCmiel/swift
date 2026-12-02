@@ -74,6 +74,65 @@ struct Stash {
   void handOut(View &out) const [[clang::lifetime_capture_by(out)]];
 };
 
+struct Captured {
+  int data;
+  // expected-note@+1 {{Swift cannot represent a parameter capturing 'self' in an initializer}}
+  Captured(View &out) [[clang::lifetime_capture_by(out)]];
+};
+
+// An independent result does not hide a capture Swift cannot represent.
+// expected-note@+1 {{Swift cannot represent the lifetime annotation on parameter 'o', which may be captured by a global or unknown entity}}
+View independentCaptureGlobally(const Owner &o [[clang::lifetime_capture_by_global]]) SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+// An unannotated non-Escapable parameter does not make an API with an
+// independent result unsafe.
+View independentOfView(View v) SWIFT_RETURNS_INDEPENDENT_VALUE;
+
+struct Shared {
+  int data;
+} SWIFT_IMMORTAL_REFERENCE;
+
+// Capturing into the constructed object has the limits of 'lifetimebound'.
+struct SWIFT_NONESCAPABLE CapturingCtor {
+  // expected-note@+1 {{Swift cannot represent the lifetime annotation on parameter 'v', an rvalue reference that is not guaranteed to outlive the call}}
+  CapturingCtor(View &&v [[clang::lifetime_capture_by_this]]);
+  // expected-note@+1 {{Swift cannot represent the lifetime annotation on parameter 's', which is imported as a class}}
+  CapturingCtor(const Shared &s [[clang::lifetime_capture_by_this]]);
+  const int *p;
+};
+
+// Swift drops a dependency whose target is Escapable, so capturing into one is
+// not enforced.
+struct SWIFT_ESCAPABLE EscapableSink {
+  const int *p;
+  // expected-note@+1 {{this lifetime annotation is ignored: parameter 'o' is captured by 'self', which is Escapable, so Swift drops the dependency}}
+  void add(const Owner &o [[clang::lifetime_capture_by_this]]);
+  // expected-note@+1 {{this lifetime annotation is ignored: parameter 'v' is captured by 'self', which is Escapable, so Swift drops the dependency}}
+  void addView(View v [[clang::lifetime_capture_by_this]]);
+};
+
+struct SWIFT_NONESCAPABLE ViewSource {
+  const int *p;
+  // expected-note@+1 {{this lifetime annotation is ignored: 'self' is captured by parameter 'out', which is Escapable, so Swift drops the dependency}}
+  void handOut(EscapableSink &out) const [[clang::lifetime_capture_by(out)]];
+};
+
+// expected-note@+1 {{this lifetime annotation is ignored: parameter 'o' is captured by parameter 'out', which is Escapable, so Swift drops the dependency}}
+void captureIntoEscapable(EscapableSink &out, const Owner &o [[clang::lifetime_capture_by(out)]]);
+// expected-note@+1 {{this lifetime annotation is ignored: parameter 'v' is captured by parameter 'out', which is Escapable, so Swift drops the dependency}}
+void captureViewIntoEscapable(EscapableSink &out, View v [[clang::lifetime_capture_by(out)]]);
+
+// Constructing an Escapable value drops its dependencies too.
+struct SWIFT_ESCAPABLE EscapableBox {
+  const int *p;
+  // expected-warning@+2 {{the returned type 'EscapableBox' is annotated as escapable; it cannot have lifetime dependencies}}
+  // expected-note@+1 {{this lifetime annotation is ignored: the result is Escapable, so Swift drops the dependency}}
+  EscapableBox(const Owner &o [[clang::lifetime_capture_by_this]]);
+  // expected-warning@+2 {{the returned type 'EscapableBox' is annotated as escapable; it cannot have lifetime dependencies}}
+  // expected-note@+1 {{this lifetime annotation is ignored: the result is Escapable, so Swift drops the dependency}}
+  EscapableBox(const View &v [[clang::lifetimebound]]);
+};
+
 //--- test.swift
 import Life
 
@@ -114,4 +173,44 @@ func capturedEscapable(_ o: Owner, _ v: View, _ s: Stash) {
   s.handOut(&out) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
   // expected-note@-1 {{reference to unsafe instance method 'handOut'}}
   captureRefInto(o, &out)
+}
+
+func capturedByConstructor(_ v: View) {
+  var out = v
+  _ = Captured(&out) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe initializer 'init(_:)'}}
+}
+
+func independentResults(_ o: Owner, _ v: View) {
+  _ = independentCaptureGlobally(o) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe global function 'independentCaptureGlobally'}}
+  _ = independentOfView(v)
+}
+
+func capturedIntoConstructed(_ v: consuming View, _ s: Shared) {
+  _ = CapturingCtor(consuming: v) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe initializer 'init(consuming:)'}}
+  _ = CapturingCtor(s) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe initializer 'init(_:)'}}
+}
+
+func capturedIntoEscapable(_ o: Owner, _ v: View, _ s: EscapableSink, _ src: ViewSource) {
+  var sink = s
+  sink.add(o) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe instance method 'add'}}
+  sink.addView(v) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe instance method 'addView'}}
+  src.handOut(&sink) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe instance method 'handOut'}}
+  captureIntoEscapable(&sink, o) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe global function 'captureIntoEscapable'}}
+  captureViewIntoEscapable(&sink, v) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe global function 'captureViewIntoEscapable'}}
+}
+
+func constructedEscapable(_ o: Owner, _ v: View) {
+  _ = EscapableBox(o) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe initializer 'init(_:)'}}
+  _ = EscapableBox(v) // expected-warning {{expression uses unsafe constructs but is not marked with 'unsafe'}}
+  // expected-note@-1 {{reference to unsafe initializer 'init(_:)'}}
 }

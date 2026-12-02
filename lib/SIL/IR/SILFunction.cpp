@@ -23,6 +23,7 @@
 #include "swift/AST/GenericEnvironment.h"
 #include "swift/AST/LocalArchetypeRequirementCollector.h"
 #include "swift/AST/Module.h"
+#include "swift/AST/SemanticAttrs.h"
 #include "swift/AST/Stmt.h"
 #include "swift/Basic/CodeGenerationModel.h"
 #include "swift/Basic/OptimizationMode.h"
@@ -298,6 +299,7 @@ void SILFunction::init(
   // lowered by the stage term in hasLoweredAddresses() and needs no flag.
   this->HasLoweredAddresses = false;
   this->HasOwnershipForTrivialValues = false;
+  this->HasUnresolvedLifetimes = false;
 
   // A function is born at the stage floor. Content created after the module
   // commits to a stage is built to that stage's rules.
@@ -308,6 +310,7 @@ void SILFunction::init(
   this->HasOwnership = true,
   this->WasDeserializedCanonical = false;
   this->IsWithoutActuallyEscapingThunk = false;
+  this->IsClosure = false;
   this->OptMode = unsigned(OptimizationMode::NotSet);
   this->perfConstraints = PerformanceConstraints::None;
   this->EffectsKindAttr = unsigned(E);
@@ -339,6 +342,7 @@ void SILFunction::setFunctionStage(SILStage stage) {
 
 void SILFunction::inheritDerivedFrom(const SILFunction *from) {
   setHasLoweredAddresses(from->hasLoweredAddresses());
+  setHasUnresolvedLifetimes(from->hasUnresolvedLifetimes());
   // Only ever move forward. The clone was born at the module's stage floor,
   // which can already be ahead of a source that predates a commit, such as a
   // snapshot.
@@ -445,9 +449,11 @@ void SILFunction::createSnapshot(int id) {
   newSnapshot->CodeGenModel = CodeGenModel;
   newSnapshot->HasOwnership = HasOwnership;
   newSnapshot->IsWithoutActuallyEscapingThunk = IsWithoutActuallyEscapingThunk;
+  newSnapshot->IsClosure = IsClosure;
   newSnapshot->OptMode = OptMode;
   newSnapshot->copyEffects(this);
   newSnapshot->HasLoweredAddresses = HasLoweredAddresses;
+  newSnapshot->HasUnresolvedLifetimes = HasUnresolvedLifetimes;
 
   SILFunctionCloner cloner(newSnapshot);
   cloner.cloneFunction(this);
@@ -691,10 +697,20 @@ static bool isExportedSpecializedBodyOf(const SILFunction *parent,
       return true;
 
   // An erased function loses its SIL attributes, but keeps its declaration.
-  if (auto *decl = parent->getDeclRef().getAbstractFunctionDecl())
+  if (auto *decl = parent->getDeclRef().getAbstractFunctionDecl()) {
     for (auto *attr : decl->getAttrs().getAttributes<SpecializedAttr>())
       if (attr->isExported() && matches(attr->getSpecializedSignature(decl)))
         return true;
+    // A member also gets exported specializations from its type's attributes
+    // (see SILFunctionBuilder, which also skips default argument generators).
+    SmallVector<SpecializedAttr::TypeLevelSpecialization, 2> typeLevelSigs;
+    if (!parent->getDeclRef().isDefaultArgGenerator())
+      SpecializedAttr::getTypeLevelSpecializations(decl, typeLevelSigs);
+    if (llvm::any_of(typeLevelSigs, [&](auto &specialization) {
+          return specialization.exported && matches(specialization.signature);
+        }))
+      return true;
+  }
   return false;
 }
 
@@ -727,6 +743,11 @@ bool SILFunction::isExportedSpecialization() const {
       !getName().ends_with("Ts5"))
     return false;
 
+  // Asked for by a '@specialized' declaration without a body, in this module or
+  // an imported one.
+  if (getModule().isExportedSpecializationOfImportedFunction(getName()))
+    return true;
+
   // Library side, created in this module: the specialization info knows the
   // generic function.
   if (isSpecialization())
@@ -743,6 +764,15 @@ bool SILFunction::isExportedSpecialization() const {
     parent = getModule().getSILLoader()->lookupSILFunction(
         parentName, /*linkage=*/std::nullopt);
   return parent && isExportedSpecializedBodyOf(parent, getName());
+}
+
+bool SILFunction::hasBodyForImportedSpecialization() const {
+  // A loaded body that may be specialized: not '@_optimize(none)', 'dynamic'
+  // or marked never to be specialized.
+  return isDefinition() &&
+         getOptimizationMode() != OptimizationMode::NoOptimization &&
+         !isDynamicallyReplaceable() &&
+         !hasSemanticsAttr(semantics::OPTIMIZE_SIL_SPECIALIZE_GENERIC_NEVER);
 }
 
 bool SILFunction::hasNonUniqueDefinition() const {
@@ -1353,7 +1383,11 @@ SILFunction::isPossiblyUsedExternally() const {
       isSwiftRuntimeFunction())
     return true;
 
-  return swift::isPossiblyUsedExternally(linkage, getModule().isWholeModule());
+  if (swift::isPossiblyUsedExternally(linkage, getModule().isWholeModule()))
+    return true;
+
+  // The generated C++ header may call this function.
+  return getDeclRef().mayBeCalledFromCxxHeader(getModule());
 }
 
 bool SILFunction::shouldBePreservedForDebugger() const {

@@ -499,6 +499,7 @@ MacroSyntax unbridge(BridgedMacroSyntax cSyntax) {
   case BridgedMacroSyntaxFreestanding:
     return MacroSyntax::Freestanding;
   }
+  llvm_unreachable("covered switch");
 }
 
 BridgedMacroRoleAttr BridgedMacroRoleAttr_createParsed(
@@ -765,12 +766,32 @@ BridgedSemanticsAttr_createParsed(BridgedASTContext cContext, SourceLoc atLoc,
                     /*Implicit=*/false);
 }
 
+BridgedTailAllocatedAttr BridgedTailAllocatedAttr_createParsed(
+    BridgedASTContext cContext, SourceLoc atLoc, SourceRange range,
+    Identifier countsName, SourceLoc countsNameLoc, BridgedArrayRef cTypes) {
+  return TailAllocatedAttr::createParsed(cContext.unbridged(), atLoc, range,
+                                         countsName, countsNameLoc,
+                                         cTypes.unbridged<TypeRepr *>());
+}
+
 BridgedTargetAttr
 BridgedTargetAttr_createParsed(BridgedASTContext cContext, SourceLoc atLoc,
                                SourceRange range, BridgedStringRef cValue) {
   return new (cContext.unbridged())
       TargetAttr(cValue.unbridged(), atLoc, range,
                 /*Implicit=*/false);
+}
+
+BridgedScopeParamsAttr
+BridgedScopeParamsAttr_createParsed(BridgedASTContext cContext,
+                                    SourceLoc atLoc, SourceRange range,
+                                    BridgedArrayRef cParams) {
+  SmallVector<Located<ScopeName>, 2> params;
+  for (auto cParam : cParams.unbridged<BridgedLocatedIdentifier>())
+    params.push_back({ScopeName(cParam.Name), cParam.NameLoc});
+  auto &ctx = cContext.unbridged();
+  return new (ctx)
+      ScopeParamsAttr(atLoc, range, ScopeParamListRepr::create(ctx, params));
 }
 
 BridgedSetterAccessAttr

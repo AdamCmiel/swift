@@ -142,12 +142,12 @@ namespace {
       }
       assert(keyLength == static_cast<uint16_t>(keyLength));
 
-      uint32_t dataLength = (sizeof(uint32_t) + 1) * data.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      uint64_t dataLength = (sizeof(uint32_t) + 1) * data.size();
+      assert(llvm::isUInt<32>(dataLength) && "decl table entry too large");
 
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -312,11 +312,12 @@ namespace {
                                                     data_type_ref data) {
       uint32_t keyLength = key.str().size();
       assert(keyLength == static_cast<uint16_t>(keyLength));
-      uint32_t dataLength = (sizeof(uint32_t) * 2) * data.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      uint64_t dataLength = (sizeof(uint32_t) * 2) * data.size();
+      assert(llvm::isUInt<32>(dataLength) &&
+             "nested type decls table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -418,13 +419,12 @@ namespace {
     std::pair<unsigned, unsigned> EmitKeyDataLength(raw_ostream &out,
                                                     key_type_ref key,
                                                     data_type_ref data) {
-      // This will trap if a single ValueDecl has more than 16383 members
-      // with the same DeclBaseName. Seems highly unlikely.
-      assert((data.size() < (1 << 14)) && "Too many members");
-      uint32_t dataLength = sizeof(uint32_t) * data.size(); // value DeclIDs
+      uint64_t dataLength = sizeof(uint32_t) * data.size(); // value DeclIDs
+      assert(llvm::isUInt<32>(dataLength) &&
+             "decl members table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       // No need to write the key length; it's constant.
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { sizeof(uint32_t), dataLength };
     }
 
@@ -582,8 +582,9 @@ static Accessors getAccessors(const AbstractStorageDecl *storage) {
   accessors.ReadImpl = getRawReadImplKind(impl.getReadImpl());
   accessors.WriteImpl = getRawWriteImplKind(impl.getWriteImpl());
   accessors.ReadWriteImpl = getRawReadWriteImplKind(impl.getReadWriteImpl());
-  auto decls = storage->getAllAccessors();
-  accessors.Decls.append(decls.begin(), decls.end());
+  storage->visitEmittedAccessors([&](auto *accessor) {
+    accessors.Decls.push_back(accessor);
+  });
   return accessors;
 }
 
@@ -1066,12 +1067,17 @@ void Serializer::writeHeader() {
     if (auto build = Options.UserModuleVersion.getBuild()) {
       userModuleBuild = *build;
     }
+    auto userModuleSubbuild = 0;
+    if (auto subbuild = Options.UserModuleVersion.getSubbuild()) {
+      userModuleSubbuild = *subbuild;
+    }
     Metadata.emit(ScratchRecord,
                   SWIFTMODULE_VERSION_MAJOR, SWIFTMODULE_VERSION_MINOR,
                   shortVersionStringLength,
                   compatibilityVersionStringLength,
                   userModuleMajor, userModuleMinor,
                   userModuleSubminor, userModuleBuild,
+                  userModuleSubbuild,
                   versionString.str());
 
     if (!Options.SDKName.empty())
@@ -2430,7 +2436,10 @@ void Serializer::writeCrossReference(const DeclContext *DC, uint32_t pathLen) {
     Identifier discriminator;
     if (generic->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile = cast<FileUnit>(generic->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
+      // Clang modules do not provide a namespace, so no discriminator is
+      // needed, even for non-public C++ members.
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(generic);
     }
 
     bool isProtocolExt = DC->getParent()->getExtendedProtocolDecl();
@@ -2616,7 +2625,8 @@ void Serializer::writeCrossReference(const Decl *D) {
     if (type->isOutermostPrivateOrFilePrivateScope()) {
       auto *containingFile =
          cast<FileUnit>(type->getDeclContext()->getModuleScopeContext());
-      discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
+      if (!isa<ClangModuleUnit>(containingFile))
+        discriminator = containingFile->getDiscriminatorForPrivateDecl(type);
     }
 
     Identifier name = type->getName();
@@ -3107,10 +3117,12 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     case DeclAttrKind::ObjCRuntimeName:
     case DeclAttrKind::RestatedObjCConformance:
     case DeclAttrKind::ClangImporterSynthesizedType:
+    case DeclAttrKind::CArrayProjection:
     case DeclAttrKind::PrivateImport:
     case DeclAttrKind::AllowFeatureSuppression:
     case DeclAttrKind::Diagnose:
     case DeclAttrKind::Callable:
+    case DeclAttrKind::ScopeParams:
       llvm_unreachable("cannot serialize attribute");
 
 #define SIMPLE_DECL_ATTR(_, CLASS, ...)                                        \
@@ -3348,6 +3360,7 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           case AvailabilityDomain::Kind::Custom:
             return AvailabilityDomainKind::Custom;
         }
+        llvm_unreachable("covered switch");
       };
 
       auto domainKind = getDomainKind(domain);
@@ -3438,8 +3451,9 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
     case DeclAttrKind::Specialize: {
       auto abbrCode = S.DeclTypeAbbrCodes[SpecializeDeclAttrLayout::Code];
       auto attr = cast<AbstractSpecializeAttr>(DA);
-      auto *afd = cast<AbstractFunctionDecl>(D);
-      auto *targetFunDecl = attr->getTargetFunctionDecl(afd);
+      // On an extension, it has no target.
+      auto *VD = dyn_cast<ValueDecl>(D);
+      auto *targetFunDecl = VD ? attr->getTargetFunctionDecl(VD) : nullptr;
 
       SmallVector<IdentifierID, 4> pieces;
 
@@ -3460,7 +3474,7 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           S.Out, S.ScratchRecord, abbrCode, (unsigned)attr->isPublic(),
           (unsigned)attr->isExported(),
           (unsigned)attr->getSpecializationKind(),
-          S.addGenericSignatureRef(attr->getSpecializedSignature(afd)),
+          S.addGenericSignatureRef(attr->getSpecializedSignature(D)),
           S.addDeclRef(targetFunDecl), numSPIGroups, numAvailabilityAttrs,
           pieces);
       for (auto availAttr : attr->getAvailableAttrs()) {
@@ -3505,6 +3519,26 @@ class Serializer::DeclSerializer : public DeclVisitor<DeclSerializer> {
           S.Out, S.ScratchRecord, abbrCode, false, /*implicit flag*/
           S.addDeclRef(afd));
       writeDeclNameRefIfNeeded(theAttr->getReplacedFunctionName());
+      return;
+    }
+
+    case DeclAttrKind::TailAllocated: {
+      auto *theAttr = cast<TailAllocatedAttr>(DA);
+      auto *owner = const_cast<ClassDecl *>(cast<ClassDecl>(D));
+      auto *countsDecl = theAttr->getCountsDecl(owner);
+      if (!countsDecl)
+        return; // The attribute is invalid.
+      SmallVector<TypeID, 3> typeIDs;
+      for (Type type : theAttr->getResolvedTypes(owner)) {
+        if (type->hasError())
+          return; // The attribute is invalid.
+        typeIDs.push_back(S.addTypeRef(type));
+      }
+      auto abbrCode = S.DeclTypeAbbrCodes[TailAllocatedDeclAttrLayout::Code];
+      TailAllocatedDeclAttrLayout::emitRecord(
+          S.Out, S.ScratchRecord, abbrCode, theAttr->isImplicit(),
+          S.addDeclBaseNameRef(theAttr->getCountsName()),
+          S.addDeclRef(countsDecl), typeIDs);
       return;
     }
 
@@ -4136,6 +4170,10 @@ private:
         continue;
 
       DeclID memberID = S.addDeclRef(member);
+      // It names another module's member instead of declaring one, so it's
+      // serialized (for its specializations) but isn't a member.
+      if (SpecializedAttr::isSpecializationDeclaration(member))
+        continue;
       memberIDs.push_back(memberID);
 
       if (auto VD = dyn_cast<ValueDecl>(member)) {
@@ -7447,13 +7485,14 @@ namespace {
                                                     data_type_ref data) {
       uint32_t keyLength = key.str().size();
       assert(keyLength == static_cast<uint16_t>(keyLength));
-      uint32_t dataLength = (sizeof(uint32_t) * 2) * data.size();
+      uint64_t dataLength = (sizeof(uint32_t) * 2) * data.size();
       for (auto entry : data)
         dataLength += entry.first.size();
-      assert(dataLength == static_cast<uint16_t>(dataLength));
+      assert(llvm::isUInt<32>(dataLength) &&
+             "derivative function config table entry too large");
       endian::Writer writer(out, llvm::endianness::little);
       writer.write<uint16_t>(keyLength);
-      writer.write<uint16_t>(dataLength);
+      writer.write<uint32_t>(dataLength);
       return { keyLength, dataLength };
     }
 
@@ -7731,8 +7770,11 @@ void Serializer::writeAST(ModuleOrSourceFile DC) {
       if (auto VD = dyn_cast<ValueDecl>(D)) {
         if (!VD->hasName())
           continue;
-        topLevelDecls[VD->getBaseName()]
-          .push_back({ getKindForTable(D), addDeclRef(D) });
+        auto id = addDeclRef(D);
+        // It names another module's declaration instead of declaring one, so
+        // it's serialized (for its specializations) but can't be looked up.
+        if (!SpecializedAttr::isSpecializationDeclaration(VD))
+          topLevelDecls[VD->getBaseName()].push_back({getKindForTable(D), id});
       } else if (auto ED = dyn_cast<ExtensionDecl>(D)) {
         const NominalTypeDecl *extendedNominal = ED->getExtendedNominal();
         if (extendedNominal) {
